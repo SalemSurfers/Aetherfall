@@ -92,20 +92,31 @@ export class SceneManager {
 /// Removing a mesh from a scene does not release its geometry or its material —
 /// those live on until disposed, and a game that restarts a few times without
 /// this will run the device out of memory.
+///
+/// Anything marked `userData.persistent = true` is left alone: the game shares
+/// some geometry and materials between every operative and every prop, and
+/// disposing them with the first scene would blank the next match.
 export function disposeSceneGraph(root) {
   root.traverse((object) => {
-    if (object.geometry) object.geometry.dispose();
+    const persistent = object.userData && object.userData.persistent;
+
+    if (object.geometry && !object.geometry.userData?.persistent) {
+      object.geometry.dispose();
+    }
 
     const materials = Array.isArray(object.material)
       ? object.material
       : object.material ? [object.material] : [];
 
     for (const material of materials) {
+      if (material.userData?.persistent) continue;
       for (const value of Object.values(material)) {
-        if (value && value.isTexture) value.dispose();
+        if (value && value.isTexture && !value.userData?.persistent) value.dispose();
       }
       material.dispose();
     }
+
+    void persistent;
   });
   root.clear();
 }
