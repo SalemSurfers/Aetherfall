@@ -6,7 +6,8 @@
 // across a 64k-vertex mesh with a single material and a single draw call.
 
 import * as THREE from 'three';
-import { ISLAND, PALETTE } from '../core/config.js';
+import { ISLAND } from '../core/config.js';
+import { PALETTE } from '../core/materials.js';
 import { heightAt, biomeAt } from './heightfield.js';
 import { smoothstep, clamp } from './noise.js';
 

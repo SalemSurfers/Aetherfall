@@ -106,7 +106,12 @@ export class MatchScene extends Scene {
     this.bus = new BattleBus(this.root, path.from, path.to);
     this.player.enterBus(this.bus);
     this.player.yaw = this.bus.yaw + Math.PI;
-    this.cameraRig.yaw = this.bus.yaw;
+    // The camera's forward is (-sin yaw, -cos yaw), so yaw + PI looks along
+    // the bus's direction of travel. The same yaw is kept when the player
+    // jumps out, so the fall starts facing the way the bus was flying.
+    this.cameraRig.yaw = this.bus.yaw + Math.PI;
+    this.busCamPos = new THREE.Vector3();
+    this.busCamReady = false;
     this.busProgressAtJump = 0;
 
     // --- Bots, waiting to drop --------------------------------------------
@@ -382,24 +387,67 @@ export class MatchScene extends Scene {
     // Combat visuals.
     this.combat.update(dt);
 
-    // Camera.
-    const focus = this.phase === 'bus' ? this.bus.position : this.player.position;
-    this.cameraRig.update(dt, focus, {
-      aiming: this.player.aiming,
-      sprinting: this.player.sprinting,
-      airborne: !this.player.body.onGround && this.phase !== 'bus',
-      collision: this.phase === 'bus' ? null : this.collision
-    });
+    // Camera. On the bus it is a chase shot: behind, above and a little to one
+    // side, so the bus, its balloon and the island ahead are all in frame. The
+    // moment the player jumps out it hands over to the third-person rig.
+    if (this.phase === 'bus') {
+      this.updateBusCamera(dt);
+    } else {
+      this.cameraRig.update(dt, this.player.position, {
+        aiming: this.player.aiming,
+        sprinting: this.player.sprinting,
+        airborne: !this.player.body.onGround,
+        collision: this.collision
+      });
+    }
 
     // FOV widens on a sprint, tightens while aiming.
     const targetFov = this.settings.fov
       + (this.player.sprinting ? 4 : 0)
-      - (this.player.aiming ? 12 : 0);
+      - (this.player.aiming ? 12 : 0)
+      + (this.phase === 'bus' ? 6 : 0);
     this.game.camera.fov += (targetFov - this.game.camera.fov) * Math.min(1, dt * 6);
     this.game.camera.updateProjectionMatrix();
 
     // HUD.
     this.updateHud(dt, frame);
+  }
+
+  /// A wide chase shot behind the Battle Bus while it crosses the island.
+  updateBusCamera(dt) {
+    const bus = this.bus;
+    const cam = this.game.camera;
+    const d = bus.direction;
+
+    // Behind and above the bus, offset to the right so the balloon is visible
+    // against the sky rather than blocking the view of the island.
+    const behind = 46;
+    const up = 22;
+    const side = 20;
+    const desiredX = bus.position.x - d.x * behind + -d.z * side;
+    const desiredZ = bus.position.z - d.z * behind + d.x * side;
+    const desiredY = Math.max(
+      bus.position.y + up,
+      heightAt(desiredX, desiredZ) + 24
+    );
+
+    if (!this.busCamReady) {
+      this.busCamPos.set(desiredX, desiredY, desiredZ);
+      this.busCamReady = true;
+    } else {
+      const k = Math.min(1, dt * 2.6);
+      this.busCamPos.x += (desiredX - this.busCamPos.x) * k;
+      this.busCamPos.y += (desiredY - this.busCamPos.y) * k;
+      this.busCamPos.z += (desiredZ - this.busCamPos.z) * k;
+    }
+
+    cam.position.copy(this.busCamPos);
+    // Look a little ahead of the bus, down toward where it is going.
+    cam.lookAt(
+      bus.position.x + d.x * 26,
+      bus.position.y - 6,
+      bus.position.z + d.z * 26
+    );
   }
 
   handleInteraction(frame) {
@@ -559,6 +607,7 @@ export class MatchScene extends Scene {
       && this.phase !== 'bus';
     this.hud.setStormWarning(outside, this.player.damageFlash);
     if (this.player.damageFlash > 0) this.player.damageFlash -= dt;
+    if (this.phase !== 'bus') this.hud.showBusPanel(false);
 
     this.hud.setCrosshair({
       aiming: this.player.aiming,

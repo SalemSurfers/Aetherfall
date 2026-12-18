@@ -104,7 +104,13 @@ export class Player {
     this.state = 'freefall';
     const p = this.bus.position;
     this.body.position.set(p.x, p.y, p.z);
-    this.body.velocity.set(0, 0, 0);
+    // Carry the bus's forward speed into the fall, so the player peels away
+    // from the bus instead of dropping straight out of its roof.
+    this.body.velocity.set(
+      this.bus.direction.x * this.bus.speed * 0.7,
+      0,
+      this.bus.direction.z * this.bus.speed * 0.7
+    );
     this.yaw = this.cameraRig.yaw + Math.PI;
     this.character.setGliderVisible(false);
     return true;
@@ -181,8 +187,10 @@ export class Player {
       body.position.y += body.velocity.y * dt;
       body.position.z += body.velocity.z * dt;
 
-      // Deploy once low enough, exactly as the brief asks.
-      if (altitude < MATCH.gliderDeployHeight || frame.jump) {
+      // Deploy automatically at the low altitude, exactly as the brief asks.
+      // Not on a button press: the same tap that leaves the bus must not pop
+      // the glider at the top of the fall.
+      if (altitude < MATCH.gliderDeployHeight) {
         this.deployGlider(ctx);
       }
     } else {

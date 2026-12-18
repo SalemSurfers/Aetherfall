@@ -206,7 +206,9 @@ export class Bot {
       const dy = actor.position.y - pos.y;
       const dist = Math.hypot(dx, dz);
       if (dist > this.viewRange) continue;
-      if (Math.abs(dy) > 30) continue;
+      // A bot on the ground does not pick a glider out of the sky: it can only
+      // fight what is at its own level.
+      if (Math.abs(dy) > 10) continue;
 
       // Field of view, but be forgiving once a bot is already engaged.
       if (this.targetActor !== actor && dist > 18) {

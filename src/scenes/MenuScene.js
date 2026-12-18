@@ -8,6 +8,7 @@ import { makeSkyDome, makeLightRig } from '../core/materials.js';
 import { buildTerrain, buildOcean, buildSeaFloor } from '../world/terrain.js';
 import { makeDistantRidge } from '../world/props.js';
 import { MainMenu, SettingsScreen, HowToScreen } from '../ui/menus.js';
+import { ISLAND } from '../core/config.js';
 import { MatchScene } from './MatchScene.js';
 
 export const DEFAULT_SETTINGS = {
@@ -104,12 +105,12 @@ export class MenuScene extends Scene {
   }
 
   update(dt) {
-    // A slow orbit high over the coast, the shot a title screen wants.
+    // A slow orbit high over the island, the shot a title screen wants.
     this.camTimer += dt;
     this.camAngle += dt * 0.035;
 
-    const radius = 760;
-    const height = 300 + Math.sin(this.camTimer * 0.08) * 70;
+    const radius = this.camDistance ?? 760;
+    const height = radius * 0.4 + Math.sin(this.camTimer * 0.08) * 70;
     const cam = this.game.camera;
     cam.position.set(
       Math.cos(this.camAngle) * radius,
@@ -130,6 +131,24 @@ export class MenuScene extends Scene {
     cam.fov = width < height ? 82 : 66;
     cam.updateProjectionMatrix();
     cam.updateMatrixWorld();
+
+    // The orbit distance is derived from the horizontal field of view, so the
+    // whole island — not just a hill in the distance — is in frame on a phone
+    // held upright as well as on a wide window.
+    const halfV = (cam.fov * Math.PI) / 360;
+    const halfH = Math.atan(Math.tan(halfV) * cam.aspect);
+    this.camDistance = Math.max(
+      700,
+      (ISLAND.radius * 1.12) / Math.max(0.2, Math.tan(halfH))
+    );
+
+    // The haze is anchored to the camera distance rather than to the match's
+    // ground-level fog: at 1300 units away the match fog (380–1600) would wash
+    // out 82 % of the island into flat grey. Here it only touches the far rim.
+    if (this.root.fog) {
+      this.root.fog.near = this.camDistance * 0.95;
+      this.root.fog.far = this.camDistance * 3.4;
+    }
   }
 
   dispose() {

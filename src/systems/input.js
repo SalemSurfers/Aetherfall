@@ -48,6 +48,10 @@ export class Input {
       if (!this.enabled) return;
       this.keys.add(e.code);
 
+      // A held key repeats keydown; only the first press should queue a
+      // one-shot action, or holding Space would re-trigger the jump every frame.
+      if (e.repeat) return;
+
       switch (e.code) {
         case 'Space':
           this.jumpQueued = true;
