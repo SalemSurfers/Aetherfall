@@ -44,7 +44,7 @@ export class MenuScreen {
 // --- Main menu ---------------------------------------------------------------
 
 export class MainMenu extends MenuScreen {
-  constructor({ onPlay, onSettings, onHowTo }) {
+  constructor({ onPlay, onSettings, onHowTo, onMultiplayer }) {
     super('main-menu');
 
     this.root.innerHTML = `
@@ -64,6 +64,10 @@ export class MainMenu extends MenuScreen {
             <span class="mb-label">DEPLOY</span>
             <span class="mb-hint">Enter</span>
           </button>
+          <button class="mm-btn" data-action="multiplayer">
+            <span class="mb-label">MULTIPLAYER</span>
+            <span class="mb-hint">Online</span>
+          </button>
           <button class="mm-btn" data-action="settings">
             <span class="mb-label">SETTINGS</span>
           </button>
@@ -75,6 +79,7 @@ export class MainMenu extends MenuScreen {
       </div>`;
 
     this.root.querySelector('[data-action="play"]').addEventListener('click', () => onPlay?.());
+    this.root.querySelector('[data-action="multiplayer"]').addEventListener('click', () => onMultiplayer?.());
     this.root.querySelector('[data-action="settings"]').addEventListener('click', () => onSettings?.());
     this.root.querySelector('[data-action="howto"]').addEventListener('click', () => onHowTo?.());
 

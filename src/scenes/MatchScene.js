@@ -9,13 +9,13 @@ import { MATCH, WEAPONS, RARITY_BY_ID, POIS, ISLAND } from '../core/config.js';
 import { heightAt } from '../world/heightfield.js';
 import { World } from '../world/world.js';
 import { buildTerrain, buildOcean, buildSeaFloor } from '../world/terrain.js';
-import { makeSkyDome, makeLightRig } from '../core/materials.js';
+import { makeSkyDome, makeLightRig, makeCloudLayer, focusSun } from '../core/materials.js';
 import { mulberry32 } from '../world/noise.js';
 import { CollisionWorld } from '../systems/physics.js';
 import { Input } from '../systems/input.js';
 import { ThirdPersonCamera } from '../systems/camera.js';
 import { Combat } from '../systems/combat.js';
-import { LootField } from '../systems/loot.js';
+import { LootField, resetLootIds } from '../systems/loot.js';
 import { Storm } from '../systems/storm.js';
 import { BuildSystem } from '../systems/build.js';
 import { Player } from '../entities/player.js';
@@ -24,7 +24,12 @@ import { BattleBus, pickBusPath } from '../entities/battlebus.js';
 import { MatchHUD, bindTouchControls } from '../ui/hud.js';
 import { PauseScreen, SettingsScreen, EndScreen, MapOverlay } from '../ui/menus.js';
 import { haptic } from '../haptics.js';
-import { playSound, playAt, resumeAudio } from '../core/audio.js';
+import {
+  playSound, playAt, resumeAudio, footstep, startMusic, stopMusic,
+  startAmbience, stopAmbience, updateAudio
+} from '../core/audio.js';
+import { updateWind } from '../world/wind.js';
+import { OnlineMatch } from '../net/online.js';
 
 export class MatchScene extends Scene {
   constructor(game, options = {}) {
@@ -35,6 +40,14 @@ export class MatchScene extends Scene {
     };
     this.seed = options.seed ?? Math.floor(Math.random() * 100000);
     this.onExit = options.onExit ?? (() => {});
+    // Present only for an online match: the live Colyseus room plus the
+    // connection that owns it. Everything else in this scene is unchanged.
+    this.online = options.online ?? null;
+    this.onlineMatch = null;
+    this.onlinePlacement = 0;
+    this.onlineTotal = 0;
+    this.victory = null;
+    this.pendingEndStats = null;
     this.paused = false;
     this.matchOver = false;
     this.elapsed = 0;
@@ -49,7 +62,9 @@ export class MatchScene extends Scene {
     const r = this.random = mulberry32(this.seed);
 
     this.root.background = new THREE.Color(0x8fb4cf);
-    this.root.fog = new THREE.Fog(0xa9c2d4, 420, 1700);
+    // Haze starts well past a town's width and only really bites at the far
+    // rim, so the island keeps its colour instead of fading to grey.
+    this.root.fog = new THREE.Fog(0xa9c2d4, 700, 2600);
 
     const sky = makeSkyDome();
     this.sky = sky.mesh;
@@ -57,7 +72,13 @@ export class MatchScene extends Scene {
     this.root.add(this.sky);
     this.root.environment = sky.texture;
 
-    this.lights = makeLightRig(this.root);
+    this.clouds = makeCloudLayer(28);
+    this.root.add(this.clouds);
+
+    this.lights = makeLightRig(this.root, new THREE.Vector3(0.55, 0.62, 0.55), {
+      shadowMapSize: this.game.renderer.userData?.shadowMapSize ?? 1024,
+      shadowExtent: 60
+    });
 
     // --- Island ------------------------------------------------------------
     this.terrain = buildTerrain();
@@ -69,6 +90,7 @@ export class MatchScene extends Scene {
     const ocean = buildOcean();
     this.ocean = ocean.mesh;
     this.oceanNormal = ocean.normalMap;
+    this.oceanDetailNormal = ocean.detailNormal;
     this.root.add(this.ocean);
 
     // --- Props and collision ----------------------------------------------
@@ -114,8 +136,9 @@ export class MatchScene extends Scene {
     this.busCamReady = false;
     this.busProgressAtJump = 0;
 
-    // --- Bots, waiting to drop --------------------------------------------
-    this.spawnBots(r);
+    // --- Opponents ---------------------------------------------------------
+    // Online matches are real players only: no AI is ever used to pad a lobby.
+    if (!this.online) this.spawnBots(r);
 
     // --- HUD ---------------------------------------------------------------
     this.hud = new MatchHUD();
@@ -129,7 +152,9 @@ export class MatchScene extends Scene {
     this.unbindTouch = bindTouchControls(this.hud, this.input, {});
     this.hud.setVitals(this.player.inventory.health, 0);
     this.hud.setMaterials(this.player.inventory.materials);
-    this.hud.setAlive(Math.round(this.settings.bots) + 1);
+    this.hud.setAlive(this.online
+      ? Math.max(1, this.online.room?.state?.players?.size || 1)
+      : Math.round(this.settings.bots) + 1);
 
     // A starting weapon so the first seconds on the ground are not helpless.
     this.player.inventory.addWeapon('pistol', 'common', WEAPONS.pistol.mag);
@@ -137,7 +162,14 @@ export class MatchScene extends Scene {
 
     this.supplyTimer = 55;
     this.stormDamageTimer = 0;
-    this.aliveCount = Math.round(this.settings.bots) + 1;
+    this.aliveCount = this.online ? 1 : Math.round(this.settings.bots) + 1;
+
+    // Online: mirror the room from the first frame. The storm, the bus and the
+    // result all come from the server.
+    if (this.online) {
+      this.onlineMatch = new OnlineMatch(this, this.online);
+      this.storm.authoritative = true;
+    }
 
     this.hud.showBusPanel(true, this.touchHint('Press Space to jump'), 0);
 
@@ -145,6 +177,7 @@ export class MatchScene extends Scene {
     // also wakes the audio context, which needs a gesture behind it.
     this.onCanvasClick = () => {
       resumeAudio();
+      startAmbience();
       if (this.phase === 'playing' && !this.paused) this.input.requestPointerLock();
     };
     this.game.renderer.domElement.addEventListener('click', this.onCanvasClick);
@@ -162,10 +195,21 @@ export class MatchScene extends Scene {
       }
       // Any key wakes audio and grabs the pointer, so the first click always works.
       resumeAudio();
+      startAmbience();
     };
     window.addEventListener('keydown', this.onKeyDownUi);
 
     this.chestsOpened = 0;
+
+    // --- Audio and wind ---------------------------------------------------
+    this.player.onFootstep = (sprinting, surface) => footstep(surface, sprinting);
+    this.lastStormState = this.storm.state;
+    this.stormTickTimer = 0;
+    this.stormRumbleTimer = 0;
+
+    // The bus theme starts as the match does; it fades when you jump out.
+    startMusic('battlebus');
+    startAmbience();
   }
 
   touchHint(text) {
@@ -194,6 +238,10 @@ export class MatchScene extends Scene {
   }
 
   placeWorldLoot(r) {
+    // Ids restart per match: with the shared world seed, loot id 37 is the same
+    // drop on every client, so the server can track pickups by id.
+    resetLootIds();
+
     // Authored loot from the world builder: floor loot, then chests.
     for (const spot of this.world.lootSpots) {
       const roll = r();
@@ -265,10 +313,24 @@ export class MatchScene extends Scene {
 
     this.elapsed += dt;
 
-    // Weather and water keep moving even on the bus.
+    // Wind, water and the drifting cloud layer keep moving even on the bus.
+    updateWind(this.elapsed);
     this.oceanNormal.offset.x = (this.oceanNormal.offset.x + dt * 0.006) % 1;
     this.oceanNormal.offset.y = (this.oceanNormal.offset.y + dt * 0.004) % 1;
+    this.oceanDetailNormal.offset.x = (this.oceanDetailNormal.offset.x - dt * 0.012) % 1;
+    this.oceanDetailNormal.offset.y = (this.oceanDetailNormal.offset.y + dt * 0.008) % 1;
     this.sky.position.copy(this.game.camera.position);
+    this.clouds.userData.update(this.game.camera, this.elapsed);
+
+    updateAudio();
+    this.updateStormAudio(dt);
+
+    // The Victory Royale sequence takes the camera and the clock until the
+    // results card is due.
+    if (this.victory) {
+      this.updateVictory(dt);
+      return;
+    }
 
     const frame = this.input.sample();
 
@@ -287,7 +349,9 @@ export class MatchScene extends Scene {
         this.hud.showToast(this.touchHint('Steer with the mouse. Glider opens at 46m.'),
           3.2);
         haptic('eject');
+        playSound('eject', 0.9);
         playSound('wind', 0.7);
+        stopMusic(0.6);
       },
       onGliderDeploy: () => {
         this.hud.showToast('Glider deployed', 1.6);
@@ -329,12 +393,31 @@ export class MatchScene extends Scene {
     // The player drives the camera and the world.
     this.player.update(dt, ctx);
 
+    // Keep the shadow map on the action rather than on the whole island.
+    focusSun(this.lights, this.player.position.x, this.player.position.y, this.player.position.z);
+
+    // The near-field grass carpet follows the player rather than covering the
+    // whole island at a density nobody would notice. It only reseeds on the
+    // ground: during a freefall the player covers 10 metres several times a
+    // second, and rebuilding the carpet then would hitch the drop.
+    const cover = this.world.groundCover;
+    if (cover && this.player.state === 'ground') {
+      const dx = this.player.position.x - cover.centerX;
+      const dz = this.player.position.z - cover.centerZ;
+      if (dx * dx + dz * dz > 110) cover.reposition(this.player.position.x, this.player.position.z);
+    }
+
     // Interaction: loot drops and chests.
     this.handleInteraction(frame);
 
     // Bus.
-    this.bus.update(dt, this.elapsed);
+    if (!this.online) this.bus.update(dt, this.elapsed);
     this.updateBusWindow();
+
+    // Online: mirror the room, interpolate the other operatives and report the
+    // local player. Runs before the HUD so health and the alive count are fresh.
+    if (this.online && this.online.connection) this.online.connection.tick(dt);
+    if (this.onlineMatch) this.onlineMatch.update(dt);
 
     // Bots.
     const wasAlive = this.aliveCount;
@@ -368,10 +451,10 @@ export class MatchScene extends Scene {
 
     // Storm.
     this.storm.update(dt, this.elapsed);
-    this.applyStormDamage(dt);
+    if (!this.online) this.applyStormDamage(dt);
 
     // Loot visuals and supply drops.
-    this.loot.update(dt, this.elapsed);
+    this.loot.update(dt, this.elapsed, this.player.position);
     this.supplyTimer -= dt;
     if (this.supplyTimer <= 0 && this.phase !== 'bus') {
       this.supplyTimer = 70 + Math.random() * 40;
@@ -466,6 +549,7 @@ export class MatchScene extends Scene {
         const contents = this.loot.openChest(chest);
         this.chestsOpened++;
         this.stats.chests = this.chestsOpened;
+        if (this.onlineMatch) this.onlineMatch.sendChest(chest.index);
         haptic('chest');
         playSound('chest');
         this.hud.showToast(`Chest: ${contents.length} items`, 2);
@@ -518,6 +602,7 @@ export class MatchScene extends Scene {
       haptic('pickup');
       playSound('pickup', 0.5);
     }
+    if (this.onlineMatch) this.onlineMatch.sendLoot(item.id);
     this.loot.remove(item);
   }
 
@@ -544,9 +629,48 @@ export class MatchScene extends Scene {
       this.hud.showBusPanel(false);
       this.hud.showToast('Auto-ejected. Steer toward the ground.', 3);
       haptic('eject');
+      playSound('eject', 0.9);
+      stopMusic(0.6);
       // Bots that were still waiting are thrown out too.
       for (const bot of this.bots) {
         if (bot.dropTimer > 0) bot.dropTimer = 0;
+      }
+    }
+  }
+
+  /// Storm audio: a tick through the last ten seconds, a siren when the wall
+  /// starts to move, and a low rumble while you are caught outside it.
+  updateStormAudio(dt) {
+    const storm = this.storm;
+    if (storm.state !== this.lastStormState) {
+      if (storm.state === 'shrink' && this.phase !== 'bus') {
+        playSound('stormSiren', 0.9);
+        this.hud.showToast('The storm is closing in', 2.6);
+        haptic('storm');
+      }
+      this.lastStormState = storm.state;
+      this.stormTickTimer = 0;
+    }
+
+    if (this.phase === 'bus' || this.matchOver) return;
+
+    if (storm.state === 'break' && storm.countdown <= 10) {
+      this.stormTickTimer -= dt;
+      if (this.stormTickTimer <= 0) {
+        this.stormTickTimer = 1;
+        playSound(storm.countdown <= 3 ? 'stormWarning' : 'stormTick', 0.75);
+      }
+    }
+
+    this.stormRumbleTimer -= dt;
+    if (this.stormRumbleTimer <= 0) {
+      const outside = storm.state !== 'idle'
+        && storm.isOutside(this.player.position.x, this.player.position.z);
+      if (outside) {
+        playSound('stormRumble', 0.75);
+        this.stormRumbleTimer = 2.2;
+      } else {
+        this.stormRumbleTimer = 1.5;
       }
     }
   }
@@ -567,7 +691,6 @@ export class MatchScene extends Scene {
       p.takeDamage(storm.damage * tick, null, 'storm');
       this.hud.flashDamage();
       haptic('storm');
-      playSound('storm', 0.5);
     }
 
     // Bots caught outside take the same damage. Their own death is picked up by
@@ -586,6 +709,7 @@ export class MatchScene extends Scene {
 
   /// Everybody else is down: the player has won.
   checkVictory() {
+    if (this.online) return;
     if (this.matchOver) return;
     if (this.player.dead) return;
     if (this.aliveCount <= 1) this.finishMatch(true, null);
@@ -621,7 +745,7 @@ export class MatchScene extends Scene {
     const mapData = {
       player: this.player.position,
       storm: this.storm,
-      bots: this.bots,
+      bots: this.onlineMatch ? [...this.onlineMatch.remotes.values()] : this.bots,
       heading: this.player.yaw,
       pois: POIS,
       // The minimap is player-centred at roughly a 260-metre view, which is
@@ -652,21 +776,200 @@ export class MatchScene extends Scene {
     const minutes = Math.floor(survived / 60);
     const seconds = Math.floor(survived % 60);
 
+    const placement = this.online
+      ? Math.max(1, this.onlinePlacement || 1)
+      : (victory ? 1 : standings + 1);
+    const total = this.online
+      ? Math.max(placement, this.onlineTotal || this.onlinePlacement || 1)
+      : this.bots.length + 1;
+
     if (victory) haptic('victory');
     else haptic('defeat');
     playSound(victory ? 'victory' : 'defeat');
+    stopMusic(0.5);
+
+    this.pendingEndStats = {
+      placement,
+      total,
+      kills: this.player.kills,
+      damage: this.player.damageDealt ?? 0,
+      time: `${minutes}:${seconds.toString().padStart(2, '0')}`,
+      chests: this.chestsOpened
+    };
+
+    if (victory) this.playVictoryRoyale();
+    else this.showEndScreen(false);
+  }
+
+  // --- Victory Royale --------------------------------------------------------
+
+  /// Everybody else is down: the camera takes a slow hero orbit, confetti
+  /// falls, and the winner throws their arms up for a few seconds before the
+  /// results card appears.
+  playVictoryRoyale() {
+    this.victory = {
+      t: 0,
+      duration: 5.2,
+      angle: this.player.yaw + Math.PI * 0.6
+    };
+    // The hero shot belongs to the winner, not to the bus they arrived in.
+    if (this.bus) this.bus.group.visible = false;
+    this.spawnConfetti();
+    this.showVictoryBanner();
+
+    // A celebratory pair of punches under the fanfare.
+    playSound('elimination', 0.55);
+    setTimeout(() => playSound('elimination', 0.45), 420);
+  }
+
+  showVictoryBanner() {
+    const hud = document.getElementById('hud');
+    if (!hud) return;
+    const banner = document.createElement('div');
+    banner.className = 'victory-royale';
+    banner.innerHTML =
+      '<div class="vr-rays"></div>' +
+      '<div class="vr-title">VICTORY ROYALE</div>' +
+      '<div class="vr-sub">LAST ONE STANDING</div>';
+    hud.appendChild(banner);
+    this.victoryBanner = banner;
+    requestAnimationFrame(() => banner.classList.add('show'));
+  }
+
+  spawnConfetti() {
+    const count = 260;
+    const geometry = new THREE.PlaneGeometry(0.14, 0.22);
+    const material = new THREE.MeshBasicMaterial({
+      side: THREE.DoubleSide, transparent: true, opacity: 0.96
+    });
+    const mesh = new THREE.InstancedMesh(geometry, material, count);
+    mesh.frustumCulled = false;
+
+    const colors = [0xf6c445, 0x4fd1c5, 0xe05c8a, 0xf2f4f6, 0x7dd3fc, 0xa855f7];
+    const color = new THREE.Color();
+    const pieces = [];
+    const origin = this.player.position;
+
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const radius = Math.random() * 7.5;
+      const x = origin.x + Math.cos(angle) * radius;
+      const z = origin.z + Math.sin(angle) * radius;
+      pieces.push({
+        x,
+        y: origin.y + 2.5 + Math.random() * 9,
+        z,
+        vx: (Math.random() - 0.5) * 2.6,
+        vy: -0.8 - Math.random() * 1.4,
+        vz: (Math.random() - 0.5) * 2.6,
+        rot: Math.random() * Math.PI,
+        spin: (Math.random() - 0.5) * 9,
+        phase: Math.random() * Math.PI * 2,
+        floor: heightAt(x, z) + 0.05
+      });
+      color.setHex(colors[i % colors.length]);
+      mesh.setColorAt(i, color);
+    }
+
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.confetti = { mesh, pieces, dummy: new THREE.Object3D(), geometry, material };
+    this.root.add(mesh);
+  }
+
+  updateConfetti(dt, elapsed) {
+    const confetti = this.confetti;
+    if (!confetti) return;
+    const { mesh, pieces, dummy } = confetti;
+
+    for (let i = 0; i < pieces.length; i++) {
+      const p = pieces[i];
+      p.vy -= dt * 3.2;
+      p.x += (p.vx + Math.sin(elapsed * 2.4 + p.phase) * 0.8) * dt;
+      p.y += p.vy * dt;
+      p.z += (p.vz + Math.cos(elapsed * 2.1 + p.phase) * 0.6) * dt;
+      p.rot += p.spin * dt;
+
+      if (p.y <= p.floor) {
+        p.y = p.floor;
+        p.vx = 0;
+        p.vz = 0;
+        p.vy = 0;
+        p.spin = 0;
+        p.rot = Math.PI / 2;
+      }
+
+      dummy.position.set(p.x, p.y, p.z);
+      dummy.rotation.set(p.rot, p.phase, p.rot * 0.6);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  updateVictory(dt) {
+    const v = this.victory;
+    v.t += dt;
+
+    const cam = this.game.camera;
+    const p = this.player.position;
+
+    // A slow hero orbit, rising and falling a little.
+    v.angle += dt * 0.3;
+    const radius = 6.2;
+    const height = 2.1 + Math.sin(v.t * 0.9) * 0.4;
+    cam.position.set(
+      p.x + Math.cos(v.angle) * radius,
+      p.y + height,
+      p.z + Math.sin(v.angle) * radius
+    );
+    cam.lookAt(p.x, p.y + 1.2, p.z);
+
+    this.sky.position.copy(cam.position);
+    this.clouds.userData.update(cam, this.elapsed);
+    updateAudio();
+
+    this.player.mesh.position.copy(p);
+    this.player.mesh.rotation.y = this.player.yaw;
+    this.player.character.pose(dt, { celebrate: true, speed: 0, maxSpeed: 10 });
+
+    this.updateConfetti(dt, this.elapsed);
+
+    if (v.t >= v.duration) {
+      this.clearVictory();
+      this.showEndScreen(true);
+    }
+  }
+
+  clearVictory() {
+    this.victory = null;
+    if (this.victoryBanner) {
+      this.victoryBanner.remove();
+      this.victoryBanner = null;
+    }
+    if (this.confetti) {
+      this.root.remove(this.confetti.mesh);
+      this.confetti.geometry.dispose();
+      this.confetti.material.dispose();
+      this.confetti.mesh.dispose();
+      this.confetti = null;
+    }
+  }
+
+  showEndScreen(victory) {
+    const stats = this.pendingEndStats || {
+      placement: 1, total: 1, kills: 0, damage: 0, time: '0:00', chests: 0
+    };
 
     this.endScreen = new EndScreen({
       victory,
-      stats: {
-        placement: victory ? 1 : standings + 1,
-        total: this.bots.length + 1,
-        kills: this.player.kills,
-        damage: this.player.damageDealt ?? 0,
-        time: `${minutes}:${seconds.toString().padStart(2, '0')}`,
-        chests: this.chestsOpened
-      },
+      stats,
       onPlayAgain: () => {
+        // An online match cannot be restarted from here: the room is gone and
+        // the players are elsewhere, so "play again" returns to the menu.
+        if (this.online) {
+          this.onExit();
+          return;
+        }
         this.game.start(MatchScene, {
           settings: this.settings,
           onExit: this.onExit
@@ -730,6 +1033,9 @@ export class MatchScene extends Scene {
   }
 
   dispose() {
+    this.onlineMatch?.dispose();
+    this.onlineMatch = null;
+    this.clearVictory();
     this.input.dispose();
     this.combat.dispose();
     this.storm.dispose();
@@ -743,11 +1049,11 @@ export class MatchScene extends Scene {
     this.settingsScreen?.dispose();
     this.endScreen?.dispose();
     this.unbindTouch?.();
-    this.skyTexture.dispose();
-    this.oceanNormal.dispose();
-    // The shared prop material and the material cache survive a scene change,
-    // so they are deliberately not released here: a rematch would otherwise
-    // build on disposed materials and render black.
+    // The sky, water and material maps are generated once and shared by every
+    // scene, so they are deliberately not disposed here — a rematch would
+    // otherwise build on freed textures and render black.
+    stopAmbience();
+    stopMusic(0.2);
 
     window.removeEventListener('keydown', this.onKeyDownUi);
     this.game.renderer.domElement.removeEventListener('click', this.onCanvasClick);

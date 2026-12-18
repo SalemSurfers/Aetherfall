@@ -58,6 +58,9 @@ export class Storm {
     this.targetCenter = new THREE.Vector2(0, 0);
     this.damage = 0;
     this.shrinkProgress = 0;
+    // In an online match the server owns the phase clock; this instance only
+    // draws what it is told.
+    this.authoritative = false;
 
     this.group = new THREE.Group();
     this.texture = makeStormTexture();
@@ -156,13 +159,21 @@ export class Storm {
     this.timer = def.break;
     this.shrinkProgress = 0;
 
-    // Show the incoming circle while the storm is still holding.
+    // Show the incoming circle and wall as soon as the first phase begins.
+    this.wall.visible = true;
+    this.inner.visible = true;
     this.targetRing.position.set(this.targetCenter.x, 3.6, this.targetCenter.y);
     this.targetRing.scale.setScalar(this.targetRadius);
     this.targetRingMaterial.opacity = 0.22;
   }
 
   update(dt, elapsed) {
+    if (this.authoritative) {
+      this.updateVisuals(elapsed);
+      this.scrollTextures(elapsed);
+      return;
+    }
+
     if (this.state === 'idle') {
       this.timer -= dt;
       if (this.timer <= 0) this.beginPhase(0);
@@ -204,21 +215,52 @@ export class Storm {
     }
 
     this.updateVisuals(elapsed);
+    this.scrollTextures(elapsed);
+  }
 
-    // Scroll the energy texture; cheap, and the wall reads as alive.
+  /// Copies the server's storm into this instance. Called every frame by
+  /// OnlineMatch, before `update` draws it.
+  applyServer(server) {
+    if (!server) return;
+    this.authoritative = true;
+    this.phase = server.phase | 0;
+    this.state = server.state || 'idle';
+    this.radius = Math.max(1, server.radius || this.radius);
+    this.center.set(server.x || 0, server.z || 0);
+    this.targetRadius = Math.max(1, server.targetRadius || this.radius);
+    this.targetCenter.set(server.targetX || 0, server.targetZ || 0);
+    this.timer = Math.max(0, server.timer || 0);
+    this.damage = server.damage || 0;
+
+    // The next circle is drawn during the break so players can plan a rotation.
+    this.targetRing.position.set(this.targetCenter.x, 3.6, this.targetCenter.y);
+    this.targetRing.scale.setScalar(this.targetRadius);
+    this.targetRingMaterial.opacity = this.state === 'break' ? 0.2 : 0;
+  }
+
+  /// Scrolls the energy texture and spins the ground ring. Cheap, and the wall
+  /// reads as alive rather than as a painted cylinder.
+  scrollTextures(elapsed) {
     this.texture.offset.x = (elapsed * 0.035) % 1;
-    this.innerMaterial.map.offset.x = (elapsed * -0.06) % 1;
-    this.innerMaterial.map.offset.y = (elapsed * 0.02) % 1;
+    if (this.innerMaterial.map) {
+      this.innerMaterial.map.offset.x = (elapsed * -0.06) % 1;
+      this.innerMaterial.map.offset.y = (elapsed * 0.02) % 1;
+    }
     this.ring.rotation.z = elapsed * 0.05;
   }
 
   updateVisuals(elapsed = 0) {
+    const active = this.state !== 'idle';
+    this.wall.visible = active;
+    this.inner.visible = active;
     this.group.position.set(this.center.x, 0, this.center.y);
     this.wall.scale.set(this.radius, 1, this.radius);
     this.inner.scale.set(this.radius * 0.996, 1.02, this.radius * 0.996);
 
     const pulse = 0.5 + Math.sin(elapsed * 2.2) * 0.08;
-    this.wallMaterial.opacity = this.state === 'shrink' ? pulse + 0.1 : pulse - 0.1;
+    this.wallMaterial.opacity = active
+      ? this.state === 'shrink' ? pulse + 0.1 : pulse - 0.1
+      : 0;
 
     this.ring.position.set(this.center.x, 3.5, this.center.y);
     this.ring.scale.setScalar(this.radius);

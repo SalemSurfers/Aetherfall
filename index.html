@@ -19,4 +19,8 @@
   }
 }
 </script>
+<!-- The official Colyseus browser SDK, vendored as a plain script: it exposes
+     window.Colyseus, and it is loaded before the module graph so the online
+     menu can open a socket on the first tap. -->
+<script src="vendor/colyseus/colyseus.js"></script>
 <script type="module" src="src/main.js"></script>

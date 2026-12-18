@@ -9,6 +9,13 @@ import { heightAt } from '../world/heightfield.js';
 
 let nextLootId = 1;
 
+/// Loot ids restart with every match. Online clients generate the same items
+/// from the same world seed, so an id means the same drop on every screen and
+/// the server can track what has been picked up.
+export function resetLootIds() {
+  nextLootId = 1;
+}
+
 export function rollRarity(tier, random) {
   const weights = LOOT_TABLE.tiers[tier] ?? LOOT_TABLE.tiers.floor;
   const roll = random();
@@ -245,10 +252,21 @@ export class LootField {
 
     const chest = {
       position: new THREE.Vector3(x, y, z),
-      group, lid, tier, opened: false, glow, random
+      group, lid, tier, opened: false, glow, random,
+      index: this.chests.length
     };
     this.chests.push(chest);
     return chest;
+  }
+
+  /// Opens a chest because another player did, without rolling its contents:
+  /// what is inside is local to whoever opened it.
+  openChestByIndex(index) {
+    const chest = this.chests[index | 0];
+    if (!chest || chest.opened) return;
+    chest.opened = true;
+    chest.glow.visible = false;
+    chest.lid.rotation.x = -1.9;
   }
 
   openChest(chest) {
@@ -329,6 +347,16 @@ export class LootField {
     }
   }
 
+  /// Removes a drop another player already picked up.
+  removeById(id) {
+    for (const item of this.items) {
+      if (item.id === id && !item.taken) {
+        this.remove(item);
+        return;
+      }
+    }
+  }
+
   /// A supply drop: a crate on a slow parachute that lands with a beacon.
   dropSupply(x, z, random) {
     const M = lootMaterials();
@@ -392,10 +420,19 @@ export class LootField {
     return drop;
   }
 
-  update(dt, elapsed) {
+  update(dt, elapsed, focus = null) {
+    // Loot glows are pretty but each one is a handful of draw calls. Only the
+    // items close enough to matter stay in the frame.
+    const cull = 140 * 140;
+
     // Item bob and spin.
     for (const item of this.items) {
       if (item.taken || !item.mesh) continue;
+      if (focus) {
+        const visible = item.position.distanceToSquared(focus) < cull;
+        item.mesh.visible = visible;
+        if (!visible) continue;
+      }
       const spin = item.mesh.userData.spin;
       const bob = Math.sin(elapsed * 1.8 + item.bobPhase) * 0.09;
       if (spin) {
@@ -408,7 +445,8 @@ export class LootField {
 
     // Chest lids ease open; a small courtesy so the reward reads.
     for (const chest of this.chests) {
-      if (chest.opened && chest.lid.rotation.x > -1.9) {
+      if (focus) chest.group.visible = chest.position.distanceToSquared(focus) < cull;
+      if (chest.opened && chest.lid.rotation.x > -1.9 && (!focus || chest.group.visible)) {
         chest.lid.rotation.x = Math.max(-1.9, chest.lid.rotation.x - dt * 5);
       }
     }

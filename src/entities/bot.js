@@ -81,11 +81,15 @@ export class Bot {
     this.burstLeft = 0;
     this.burstTimer = 0;
 
-    // Skill knobs: the whole match's difficulty lives here.
+    // Skill knobs: the whole match's difficulty lives here. Bots are meant to
+    // be beatable — their aim wanders well outside a human-sized target at any
+    // real fighting distance, and it takes them a beat to settle on a new one.
     this.skill = options.skill ?? MATCH.botSkill;
-    this.accuracy = 0.55 + this.skill * 0.42;
-    this.reactionTime = 0.62 - this.skill * 0.36;
+    this.accuracy = 0.3 + this.skill * 0.34;
+    this.reactionTime = 0.95 - this.skill * 0.42;
     this.viewRange = 92 + this.skill * 42;
+    this.settleTimer = 1.4;
+    this.aimWander = 0;
 
     this.weaponMesh = makeWeaponMesh('pistol');
     this.character.attachWeapon(this.weaponMesh);
@@ -224,6 +228,7 @@ export class Bot {
     }
 
     if (closest) {
+      if (this.targetActor !== closest) this.settleTimer = 1.4;
       this.targetActor = closest;
       this.targetLostTime = 0;
       this.state = STATE.FIGHTING;
@@ -434,7 +439,10 @@ export class Bot {
     const target = this.targetActor;
     if (!target || target.dead) return;
 
-    // Aim at the chest with a wander that tightens with skill and range.
+    // Aim at the chest with a wander that is deliberately wide: a bot should
+    // feel dangerous in a squad and survivable alone. The miss grows with
+    // range, is worst just after a target appears, and widens as the burst
+    // goes on, so sustained fire is a warning rather than an execution.
     const pos = this.body.position;
     const muzzle = new THREE.Vector3(pos.x, pos.y + 1.45, pos.z);
     const aim = new THREE.Vector3(
@@ -443,11 +451,20 @@ export class Bot {
       target.position.z
     );
 
+    this.settleTimer = Math.max(0, this.settleTimer - dt);
+    this.aimWander = Math.max(0, this.aimWander - dt * 0.55);
+
     const dist = muzzle.distanceTo(aim);
-    const errorScale = (1 - this.accuracy) * (1.2 + dist * 0.035);
-    aim.x += (Math.random() - 0.5) * errorScale * 2.2;
-    aim.y += (Math.random() - 0.5) * errorScale * 1.6;
-    aim.z += (Math.random() - 0.5) * errorScale * 2.2;
+    const settle = 1.35 - Math.min(1, this.settleTimer / 1.4) * 0.35;
+    const skillError = 0.55 + (1 - this.accuracy) * 1.6;
+    // Deliberately wide. At 25 m this lands roughly one shot in ten on a
+    // standing target: enough to punish standing in the open, never enough to
+    // delete a player who is moving and shooting back.
+    const error = (0.42 + dist * 0.034) * skillError * settle * (1 + this.aimWander * 0.5);
+
+    aim.x += (Math.random() - 0.5) * 2 * error;
+    aim.z += (Math.random() - 0.5) * 2 * error;
+    aim.y += ((Math.random() - 0.5) * 1.4 + 0.18) * error;
 
     const dir = aim.sub(muzzle).normalize();
 
@@ -462,9 +479,20 @@ export class Bot {
     });
 
     this.mag -= 1;
-    this.fireCooldown = 1 / def.rate;
-    this.reactionTimer = this.reactionTime * 0.35;
+    this.aimWander = Math.min(2.2, this.aimWander + 0.22);
     this.character.recoil(def.recoil * 0.5);
+
+    // Bursts, not a stream: three to five rounds, then a breath.
+    this.burstLeft -= 1;
+    if (this.burstLeft <= 0) {
+      this.burstLeft = def.auto ? 3 + Math.floor(Math.random() * 3) : 1;
+      this.fireCooldown = 1 / def.rate + (def.auto
+        ? 0.85 + Math.random() * 1.1
+        : 0.45 + Math.random() * 0.7);
+    } else {
+      this.fireCooldown = 1 / def.rate;
+    }
+    this.reactionTimer = this.reactionTime * 0.35;
 
     // Apply the damage the shot actually earned.
     for (const hit of result.results) {

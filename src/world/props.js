@@ -6,66 +6,225 @@
 // can place loot and the player can walk into the right walls.
 
 import * as THREE from 'three';
-import { mergeParts, box, cylinder, cone, sphere } from './geometry.js';
+import { mergeParts, box, cylinder, sphere, jitterGeometry } from './geometry.js';
 
 // --- Vegetation --------------------------------------------------------------
 
+// Shared, jittered primitives. They are built once and reused by every tree of
+// a kind: mergeParts copies the vertex data and leaves these originals alone.
+let pineTierGeo = null;
+let broadBlobGeo = null;
+let rockBlobGeo = null;
+let palmFrondGeo = null;
+
+function tierGeometry() {
+  if (!pineTierGeo) {
+    pineTierGeo = jitterGeometry(new THREE.ConeGeometry(1, 1, 7, 1, false), 0.13, 3);
+    pineTierGeo.userData.persistent = true;
+    pineTierGeo.translate(0, 0.5, 0);
+  }
+  return pineTierGeo;
+}
+
+function blobGeometry() {
+  if (!broadBlobGeo) {
+    broadBlobGeo = jitterGeometry(new THREE.IcosahedronGeometry(1, 0), 0.22, 7);
+    broadBlobGeo.userData.persistent = true;
+  }
+  return broadBlobGeo;
+}
+
+function rockGeometry() {
+  if (!rockBlobGeo) {
+    rockBlobGeo = jitterGeometry(new THREE.IcosahedronGeometry(1, 1), 0.26, 11);
+    rockBlobGeo.userData.persistent = true;
+  }
+  return rockBlobGeo;
+}
+
+function frondGeometry() {
+  if (!palmFrondGeo) {
+    // A tapered blade with a droop built into its vertices: 6 segments, so the
+    // silhouette curves instead of reading as a flat plank.
+    const positions = [];
+    const normals = [];
+    const segments = 7;
+    for (let s = 0; s < segments; s++) {
+      const t0 = s / segments;
+      const t1 = (s + 1) / segments;
+      const w0 = 0.34 * (1 - t0 * 0.92);
+      const w1 = 0.34 * (1 - t1 * 0.92);
+      const z0 = t0 * 3.4;
+      const z1 = t1 * 3.4;
+      const y0 = -t0 * t0 * 1.5;
+      const y1 = -t1 * t1 * 1.5;
+      // Two triangles per segment, left and right of the spine.
+      positions.push(-w0, y0, z0, w0, y0, z0, -w1, y1, z1);
+      positions.push(w0, y0, z0, w1, y1, z1, -w1, y1, z1);
+      for (let i = 0; i < 6; i++) normals.push(0, 1, 0);
+    }
+    palmFrondGeo = new THREE.BufferGeometry();
+    palmFrondGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    palmFrondGeo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    palmFrondGeo.computeVertexNormals();
+    palmFrondGeo.userData.persistent = true;
+  }
+  return palmFrondGeo;
+}
+
 export function makePineGeometry(height = 13) {
-  const trunkH = height * 0.46;
-  const parts = [
-    cylinder(0.26, 0.4, trunkH, 6, 0, trunkH / 2, 0, 0x4a3524),
-    cone(height * 0.16, height * 0.34, 8, 0, trunkH + height * 0.11, 0, 0x2c4a2c),
-    cone(height * 0.125, height * 0.29, 8, 0, trunkH + height * 0.24, 0, 0x35563a),
-    cone(height * 0.085, height * 0.25, 8, 0, trunkH + height * 0.38, 0, 0x3e6644)
-  ];
-  // A light snow cap on the upper tiers.
-  parts.push(cone(height * 0.055, height * 0.13, 8, 0, trunkH + height * 0.45, 0, 0xf2f6f8));
+  const trunkH = height * 0.52;
+  const parts = [];
+
+  // A slightly bent, tapered trunk in three segments, with a flared root.
+  const bends = [0, 0.12, 0.24];
+  for (let i = 0; i < 3; i++) {
+    const t = i / 3;
+    const r = 0.3 - t * 0.16;
+    parts.push(cylinder(r * 0.82, r, trunkH / 3, 7,
+      bends[i] * 0.35, trunkH / 3 * (i + 0.5), bends[i] * 0.2, 0x4a3524));
+  }
+  parts.push(cylinder(0.44, 0.56, 0.5, 7, 0, 0.25, 0, 0x3d2c1e));
+
+  // Five ragged tiers, each smaller and lighter than the one below. The
+  // gradient darkens the underside of every tier, which is what gives the
+  // canopy its depth at a distance.
+  const tiers = 5;
+  for (let i = 0; i < tiers; i++) {
+    const t = i / (tiers - 1);
+    const radius = height * 0.2 * (1 - t * 0.84) + 0.35;
+    const tierH = height * 0.19 * (1 - t * 0.35);
+    const y = trunkH * 0.62 + t * height * 0.5;
+    const matrix = new THREE.Matrix4()
+      .makeScale(radius, tierH, radius)
+      .premultiply(new THREE.Matrix4().makeRotationY(i * 0.7))
+      .setPosition(bends[2] * 0.35, y, bends[2] * 0.2);
+    parts.push({
+      geometry: tierGeometry(),
+      matrix,
+      gradient: [0x1f3a24, 0x4d7a44]
+    });
+  }
+
+  // Bare lower branches, so the trunk is not a pole.
+  for (let i = 0; i < 3; i++) {
+    const a = i * 1.31;
+    const y = trunkH * (0.5 + i * 0.09);
+    const len = height * (0.13 - i * 0.014);
+    const m = new THREE.Matrix4()
+      .makeRotationZ(-0.5 - i * 0.04)
+      .premultiply(new THREE.Matrix4().makeRotationY(a))
+      .setPosition(Math.cos(a) * len * 0.45, y, Math.sin(a) * len * 0.45);
+    parts.push({
+      geometry: new THREE.CylinderGeometry(0.03, 0.075, len, 4),
+      matrix: m,
+      color: 0x4e3a26
+    });
+  }
+
   return mergeParts(parts);
 }
 
 export function makePalmGeometry(height = 11) {
   const parts = [];
-  const segs = 6;
-  const lean = 0.16;
+  const segs = 9;
+  const lean = 0.2;
+
+  // Curved trunk, narrowing toward the crown.
   for (let i = 0; i < segs; i++) {
     const t = i / segs;
-    const r = 0.26 - t * 0.1;
-    parts.push(cylinder(r * 0.9, r, height / segs, 6,
-      Math.sin(t * 1.2) * lean * height * 0.35, height / segs * (i + 0.5),
-      Math.sin(t * 0.7) * lean * height * 0.2, 0x8b7550));
+    const r = 0.3 - t * 0.13;
+    const x = Math.sin(t * 1.35) * lean * height * 0.42;
+    const z = Math.sin(t * 0.8) * lean * height * 0.22;
+    parts.push(cylinder(r * 0.88, r, height / segs * 1.08, 8, x, height / segs * (i + 0.5),
+      z, i % 2 ? 0x8f7a52 : 0x7d6844));
   }
-  const topX = Math.sin(1.2) * lean * height * 0.35;
-  const topZ = Math.sin(0.7) * lean * height * 0.2;
-  for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2;
-    const frond = new THREE.BoxGeometry(0.5, 0.09, 3.6);
-    frond.translate(0, 0, 1.7);
+
+  const topX = Math.sin(1.35) * lean * height * 0.42;
+  const topZ = Math.sin(0.8) * lean * height * 0.22;
+
+  // Nine fronds fanning out and drooping.
+  for (let i = 0; i < 9; i++) {
+    const a = (i / 9) * Math.PI * 2 + (i % 2) * 0.12;
+    const tilt = 0.18 + (i % 3) * 0.16;
+    const scale = 0.85 + (i % 4) * 0.09;
     const m = new THREE.Matrix4()
-      .makeRotationY(a)
-      .premultiply(new THREE.Matrix4().makeRotationX(0.5))
-      .setPosition(topX + Math.cos(a) * 1.5, height - 0.25, topZ + Math.sin(a) * 1.5);
-    parts.push({ geometry: frond, matrix: m, color: i % 2 ? 0x3f7a3a : 0x4c8c42 });
+      .makeScale(scale, scale, scale)
+      .premultiply(new THREE.Matrix4().makeRotationY(a))
+      .premultiply(new THREE.Matrix4().makeRotationX(-tilt))
+      .setPosition(topX, height - 0.15, topZ);
+    parts.push({
+      geometry: frondGeometry(),
+      matrix: m,
+      gradient: [0x2c5f2c, 0x5f9645]
+    });
   }
-  parts.push(sphere(0.55, 6, topX, height - 0.3, topZ, 0x6b5a30, 1, 0.8, 1));
+
+  // Coconut cluster and crown knot.
+  parts.push(sphere(0.42, 7, topX, height - 0.25, topZ, 0x6b5a30, 1, 0.85, 1));
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2;
+    parts.push(sphere(0.17, 5, topX + Math.cos(a) * 0.32, height - 0.52,
+      topZ + Math.sin(a) * 0.32, 0x54431f));
+  }
+
   return mergeParts(parts);
 }
 
 export function makeBroadleafGeometry(height = 10) {
-  const trunkH = height * 0.42;
+  const trunkH = height * 0.44;
   const parts = [
-    cylinder(0.3, 0.46, trunkH, 6, 0, trunkH / 2, 0, 0x50392a),
-    sphere(height * 0.26, 7, 0, trunkH + height * 0.24, 0, 0x3e6636, 1, 0.85, 1),
-    sphere(height * 0.19, 6, height * 0.17, trunkH + height * 0.42, height * 0.08, 0x4a7640, 1, 0.8, 1),
-    sphere(height * 0.18, 6, -height * 0.15, trunkH + height * 0.34, -height * 0.1, 0x36602f, 1, 0.85, 1)
+    cylinder(0.28, 0.5, trunkH, 7, 0, trunkH / 2, 0, 0x50392a),
+    cylinder(0.2, 0.3, 0.4, 7, 0, 0.2, 0, 0x3f2c20)
   ];
+
+  // Four lifted branches, then a canopy of overlapping jittered blobs.
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 4) * Math.PI * 2 + 0.4;
+    const len = height * 0.26;
+    const m = new THREE.Matrix4()
+      .makeRotationZ(-0.62)
+      .premultiply(new THREE.Matrix4().makeRotationY(a))
+      .setPosition(Math.cos(a) * len * 0.3, trunkH * 0.92, Math.sin(a) * len * 0.3);
+    parts.push({ geometry: new THREE.CylinderGeometry(0.06, 0.16, len, 5), matrix: m, color: 0x4a3626 });
+  }
+
+  const blobs = [
+    [0, 0.3, 0, 0.32, 0x3a6132],
+    [0.2, 0.15, 0.12, 0.24, 0x497540],
+    [-0.18, 0.1, -0.1, 0.23, 0x35592c],
+    [0.05, 0.44, -0.14, 0.19, 0x548446]
+  ];
+  for (const [bx, by, bz, br, col] of blobs) {
+    const radius = height * br;
+    const matrix = new THREE.Matrix4()
+      .makeScale(radius * 1.18, radius, radius * 1.12)
+      .setPosition(bx * height, trunkH + height * 0.24 + by * height * 0.9, bz * height);
+    parts.push({
+      geometry: blobGeometry(),
+      matrix,
+      gradient: [col, 0x86b06a]
+    });
+  }
+
   return mergeParts(parts);
 }
 
 export function makeBushGeometry(r = 1.3) {
-  return mergeParts([
-    sphere(r, 6, 0, r * 0.62, 0, 0x3f6b38, 1.25, 0.8, 1.25),
-    sphere(r * 0.62, 5, r * 0.7, r * 0.5, r * 0.3, 0x4a7a40, 1.1, 0.8, 1.1)
-  ]);
+  const parts = [];
+  const blobs = [
+    [0, 0, 0, 1, 0x30552c],
+    [0.7, 0.05, 0.3, 0.66, 0x3d6934],
+    [-0.55, 0.02, 0.45, 0.58, 0x35602f],
+    [0.15, 0.28, -0.55, 0.52, 0x447138]
+  ];
+  for (const [bx, by, bz, br, col] of blobs) {
+    const matrix = new THREE.Matrix4()
+      .makeScale(r * br * 1.2, r * br * 0.82, r * br * 1.15)
+      .setPosition(bx * r, r * (0.5 + by), bz * r);
+    parts.push({ geometry: blobGeometry(), matrix, gradient: [col, 0x88b06a] });
+  }
+  return mergeParts(parts);
 }
 
 export function makeRockGeometry(size = 2) {
@@ -73,10 +232,109 @@ export function makeRockGeometry(size = 2) {
   const n = 4;
   for (let i = 0; i < n; i++) {
     const a = (i / n) * Math.PI * 2;
-    parts.push(sphere(size * (0.55 + (i % 2) * 0.22), 5,
-      Math.cos(a) * size * 0.32, size * 0.42, Math.sin(a) * size * 0.32,
-      i % 2 ? 0x817b74 : 0x6f6a64, 1.1, 0.75, 1.1));
+    const s = size * (0.52 + (i % 2) * 0.26);
+    const matrix = new THREE.Matrix4()
+      .makeScale(s * 1.15, s * 0.8, s * 1.1)
+      .setPosition(Math.cos(a) * size * 0.34, size * 0.38, Math.sin(a) * size * 0.34);
+    parts.push({
+      geometry: rockGeometry(),
+      matrix,
+      gradient: [0x4e4a45, i % 2 ? 0x9d978e : 0x8a857c]
+    });
   }
+  // A cap of moss on the sunward side.
+  parts.push({
+    geometry: rockGeometry(),
+    matrix: new THREE.Matrix4()
+      .makeScale(size * 0.62, size * 0.28, size * 0.6)
+      .setPosition(0, size * 0.68, 0),
+    color: 0x4d6b39
+  });
+  return mergeParts(parts);
+}
+
+/// New-world clutter: fallen logs, stumps, tents, fences, cars and signs. These
+/// are the props that fill the gaps between landmarks.
+export function makeLogGeometry(length = 4, radius = 0.42) {
+  const geo = new THREE.CylinderGeometry(radius * 0.92, radius, length, 10);
+  geo.rotateZ(Math.PI / 2);
+  return mergeParts([
+    { geometry: geo, matrix: new THREE.Matrix4().setPosition(0, radius * 0.92, 0),
+      gradient: [0x3a2a1c, 0x7a5a38] },
+    { geometry: new THREE.CylinderGeometry(radius * 0.9, radius * 0.9, 0.1, 10),
+      matrix: new THREE.Matrix4().makeRotationZ(Math.PI / 2).setPosition(length / 2, radius * 0.92, 0),
+      color: 0xa8845a }
+  ]);
+}
+
+export function makeStumpGeometry(radius = 0.55) {
+  return mergeParts([
+    { geometry: new THREE.CylinderGeometry(radius * 0.86, radius, 0.75, 9),
+      matrix: new THREE.Matrix4().setPosition(0, 0.37, 0), gradient: [0x33241a, 0x6b4c30] },
+    { geometry: new THREE.CylinderGeometry(radius * 0.84, radius * 0.84, 0.08, 9),
+      matrix: new THREE.Matrix4().setPosition(0, 0.75, 0), color: 0xa8845a }
+  ]);
+}
+
+export function makeTentGeometry(color = 0xb85a3c) {
+  const parts = [];
+  const tent = new THREE.ConeGeometry(1.9, 2.2, 4);
+  parts.push({
+    geometry: tent,
+    matrix: new THREE.Matrix4().makeRotationY(Math.PI / 4).setPosition(0, 1.1, 0),
+    gradient: [0x6d3121, color]
+  });
+  parts.push({
+    geometry: new THREE.BoxGeometry(0.9, 1.2, 0.1),
+    matrix: new THREE.Matrix4().makeRotationY(Math.PI / 4).setPosition(0, 0.65, 1.28),
+    color: 0x2b241d
+  });
+  parts.push({ geometry: new THREE.CylinderGeometry(0.03, 0.03, 2.7, 4),
+    matrix: new THREE.Matrix4().setPosition(0, 1.35, 0), color: 0x8d8377 });
+  return mergeParts(parts);
+}
+
+export function makeFenceGeometry(length = 3.2) {
+  const parts = [];
+  for (const x of [-length / 2, length / 2]) {
+    parts.push({ geometry: new THREE.BoxGeometry(0.13, 1.2, 0.13),
+      matrix: new THREE.Matrix4().setPosition(x, 0.6, 0), color: 0x7a6a52 });
+  }
+  for (const y of [0.45, 0.95]) {
+    parts.push({ geometry: new THREE.BoxGeometry(length, 0.09, 0.06),
+      matrix: new THREE.Matrix4().setPosition(0, y, 0), color: 0x8d7c60 });
+  }
+  return mergeParts(parts);
+}
+
+export function makeCarGeometry(color = 0x8a3b34) {
+  const parts = [];
+  parts.push({ geometry: new THREE.BoxGeometry(1.9, 0.62, 4.2),
+    matrix: new THREE.Matrix4().setPosition(0, 0.62, 0), gradient: [0x2f3338, color] });
+  parts.push({ geometry: new THREE.BoxGeometry(1.66, 0.56, 2.2),
+    matrix: new THREE.Matrix4().setPosition(0, 1.16, -0.1), gradient: [0x1f2a30, 0x557080] });
+  parts.push({ geometry: new THREE.BoxGeometry(1.72, 0.1, 2.0),
+    matrix: new THREE.Matrix4().setPosition(0, 1.44, -0.1), color: color });
+  const wheel = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 10);
+  wheel.rotateZ(Math.PI / 2);
+  for (const z of [-1.35, 1.35]) {
+    for (const x of [-0.95, 0.95]) {
+      parts.push({ geometry: wheel, matrix: new THREE.Matrix4().setPosition(x, 0.34, z), color: 0x18181a });
+    }
+  }
+  return mergeParts(parts);
+}
+
+/// A waterfront parasol, for the beach resorts.
+export function makeParasolGeometry(color = 0xd8553f) {
+  const parts = [];
+  parts.push({ geometry: new THREE.CylinderGeometry(0.05, 0.05, 2.4, 5),
+    matrix: new THREE.Matrix4().setPosition(0, 1.2, 0), color: 0x8d8377 });
+  parts.push({
+    geometry: new THREE.ConeGeometry(1.6, 0.55, 10, 1, false),
+    matrix: new THREE.Matrix4().setPosition(0, 2.35, 0),
+    gradient: [0x8e2f22, color]
+  });
   return mergeParts(parts);
 }
 
@@ -96,9 +354,9 @@ export function makeTower({ w = 16, d = 14, floors = 4, floorH = 3.6, seed = 0, 
   const lootAnchors = [];
   const roofY = floors * floorH;
 
-  const bodyColors = [0xb9b6ad, 0x9fa5a8, 0xc3bcae, 0x8e9498];
+  const bodyColors = [0xa8a49a, 0x8e9498, 0xb0a89a, 0x7f878c];
   const base = bodyColors[seed % bodyColors.length];
-  const trim = 0xf0ede6;
+  const trim = 0xdcd7cc;
   const glass = style === 0 ? 0x4f7f9e : 0x38607a;
 
   // The stairwell runs up the right-hand side of the tower. Every floor slab
@@ -463,18 +721,32 @@ export function makePropGeometry(kind, color) {
 
 /// A flat-shaded far-horizon mountain ridge, beyond the playable island.
 export function makeDistantRidge(radius = 1500, seed = 1) {
-  const segments = 64;
-  const geo = new THREE.CylinderGeometry(radius, radius, 1, segments, 1, true);
+  const segments = 128;
+  const geo = new THREE.CylinderGeometry(radius, radius, 1, segments, 5, true);
   const pos = geo.attributes.position;
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
+  const snow = new THREE.Color(0xe9eff4);
+  const base = new THREE.Color(0x3a5062);
+  const high = new THREE.Color(0x7d94a8);
+  const haze = new THREE.Color(0x9fb8c8);
+  const hazeAmount = Math.min(0.55, radius / 4200);
 
   for (let i = 0; i < pos.count; i++) {
     const ang = Math.atan2(pos.getZ(i), pos.getX(i));
-    const n = Math.sin(ang * 7 + seed) * 0.5 + Math.sin(ang * 13 + seed * 2) * 0.3;
-    const top = 60 + n * 120;
-    if (pos.getY(i) > 0) pos.setY(i, top);
-    c.setHSL(0.58, 0.14, 0.44 + n * 0.05);
+    const n = Math.sin(ang * 7 + seed) * 0.5
+      + Math.sin(ang * 13 + seed * 2) * 0.3
+      + Math.sin(ang * 29 + seed * 3) * 0.16;
+    const top = 55 + n * 135;
+    // The cylinder runs -0.5..0.5; normalise to a 0..1 vertical ramp.
+    const t = Math.max(0, Math.min(1, pos.getY(i) + 0.5));
+    pos.setY(i, t * top);
+
+    c.copy(base).lerp(high, t * 0.85);
+    // Snow on the high peaks only, and only near the summit.
+    if (top > 125) c.lerp(snow, Math.max(0, (t - 0.72)) * 2.2);
+    // Aerial perspective: the further ridge is washed toward the sky.
+    c.lerp(haze, hazeAmount);
     colors[i * 3] = c.r;
     colors[i * 3 + 1] = c.g;
     colors[i * 3 + 2] = c.b;
@@ -486,6 +758,6 @@ export function makeDistantRidge(radius = 1500, seed = 1) {
     vertexColors: true, roughness: 1, metalness: 0, side: THREE.DoubleSide
   });
   const mesh = new THREE.Mesh(geo, material);
-  mesh.position.y = -20;
+  mesh.position.y = -22;
   return mesh;
 }

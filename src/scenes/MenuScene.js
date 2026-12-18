@@ -8,6 +8,7 @@ import { makeSkyDome, makeLightRig } from '../core/materials.js';
 import { buildTerrain, buildOcean, buildSeaFloor } from '../world/terrain.js';
 import { makeDistantRidge } from '../world/props.js';
 import { MainMenu, SettingsScreen, HowToScreen } from '../ui/menus.js';
+import { MultiplayerScreen } from '../ui/multiplayer.js';
 import { ISLAND } from '../core/config.js';
 import { MatchScene } from './MatchScene.js';
 
@@ -36,7 +37,7 @@ export class MenuScene extends Scene {
     this.root.add(this.sky);
     this.root.environment = sky.texture;
 
-    this.lights = makeLightRig(this.root);
+    this.lights = makeLightRig(this.root, undefined, { shadows: false });
 
     this.terrain = buildTerrain();
     this.root.add(this.terrain);
@@ -45,6 +46,7 @@ export class MenuScene extends Scene {
     const ocean = buildOcean();
     this.ocean = ocean.mesh;
     this.oceanNormal = ocean.normalMap;
+    this.oceanDetailNormal = ocean.detailNormal;
     this.root.add(this.ocean);
 
     this.root.add(makeDistantRidge(1520, 3));
@@ -53,22 +55,55 @@ export class MenuScene extends Scene {
     this.camAngle = Math.PI * 0.35;
     this.camTimer = 0;
 
-    this.menu = new MainMenu({
-      onPlay: () => this.startMatch(),
-      onSettings: () => this.openSettings(),
-      onHowTo: () => this.openHowTo()
-    });
-    this.menu.show();
+    this.menu = null;
+    this.buildMenu();
 
     this.settingsScreen = null;
     this.howToScreen = null;
+    this.mpScreen = null;
 
     this.onKey = (e) => {
-      if (e.code === 'Enter' && !this.settingsScreen && !this.howToScreen) {
+      if (e.code === 'Enter' && !this.settingsScreen && !this.howToScreen && !this.mpScreen) {
         this.startMatch();
       }
     };
     window.addEventListener('keydown', this.onKey);
+  }
+
+  /// The menu is rebuilt rather than re-shown: disposing it also removes the
+  /// Enter-to-deploy listener, so the multiplayer screen owns the keyboard.
+  buildMenu() {
+    this.menu = new MainMenu({
+      onPlay: () => this.startMatch(),
+      onSettings: () => this.openSettings(),
+      onHowTo: () => this.openHowTo(),
+      onMultiplayer: () => this.openMultiplayer()
+    });
+    this.menu.show();
+  }
+
+  openMultiplayer() {
+    if (this.mpScreen) return;
+    this.menu?.dispose();
+    this.menu = null;
+    this.mpScreen = new MultiplayerScreen({
+      onBack: () => {
+        this.mpScreen?.dispose();
+        this.mpScreen = null;
+        this.buildMenu();
+      },
+      onMatch: (session) => {
+        this.mpScreen?.dispose();
+        this.mpScreen = null;
+        this.game.start(MatchScene, {
+          settings: this.settings,
+          online: session,
+          seed: session.seed,
+          onExit: () => this.game.start(MenuScene, { settings: this.settings })
+        });
+      }
+    });
+    this.mpScreen.show();
   }
 
   startMatch() {
@@ -105,6 +140,9 @@ export class MenuScene extends Scene {
   }
 
   update(dt) {
+    // A same-device match is hosted by this tab, and it ticks with the menu.
+    this.mpScreen?.tick?.(dt);
+
     // A slow orbit high over the island, the shot a title screen wants.
     this.camTimer += dt;
     this.camAngle += dt * 0.035;
@@ -121,6 +159,10 @@ export class MenuScene extends Scene {
 
     this.oceanNormal.offset.x = (this.oceanNormal.offset.x + dt * 0.004) % 1;
     this.oceanNormal.offset.y = (this.oceanNormal.offset.y + dt * 0.003) % 1;
+    if (this.oceanDetailNormal) {
+      this.oceanDetailNormal.offset.x = (this.oceanDetailNormal.offset.x - dt * 0.009) % 1;
+      this.oceanDetailNormal.offset.y = (this.oceanDetailNormal.offset.y + dt * 0.006) % 1;
+    }
     this.sky.position.copy(cam.position);
   }
 
@@ -152,14 +194,13 @@ export class MenuScene extends Scene {
   }
 
   dispose() {
-    this.menu.dispose();
+    this.menu?.dispose();
     this.settingsScreen?.dispose();
     this.howToScreen?.dispose();
-    this.skyTexture.dispose();
-    this.oceanNormal.dispose();
-    // The material cache is not cleared here: the prop library's shared
-    // vertex-colour material outlives the scene, and a match built on top of
-    // this one would otherwise be handed disposed materials.
+    this.mpScreen?.dispose();
+    this.mpScreen = null;
+    // The sky, water and material maps are shared by every scene for the whole
+    // session, so they are not disposed here.
     window.removeEventListener('keydown', this.onKey);
   }
 }

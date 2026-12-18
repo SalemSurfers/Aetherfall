@@ -13,9 +13,50 @@ import { propMaterial, mergeParts } from './geometry.js';
 import {
   makePineGeometry, makePalmGeometry, makeBroadleafGeometry, makeBushGeometry,
   makeRockGeometry, makeTower, makeCottage, makeWorkshop, makeContainer,
-  makeBunker, makePropGeometry, makeDistantRidge
+  makeBunker, makePropGeometry, makeDistantRidge, makeCarGeometry
 } from './props.js';
-import { buildGroundCover } from './terrain.js';
+import { buildGroundCover, buildUndergrowth } from './terrain.js';
+import { buildDetail } from './detail.js';
+import { windMaterial } from './wind.js';
+import { foliageSurface } from './textures.js';
+
+// Two wind materials for the whole game: tall canopies and low scrub. Both
+// share the wind clock in wind.js, so the forest moves as one weather system.
+let treeWindMaterial = null;
+let scrubWindMaterial = null;
+
+function treeMaterial() {
+  if (treeWindMaterial) return treeWindMaterial;
+  const surface = foliageSurface();
+  surface.map.repeat.set(3, 3);
+  surface.normalMap.repeat.set(3, 3);
+  surface.roughnessMap.repeat.set(3, 3);
+  treeWindMaterial = windMaterial({
+    height: 14,
+    amplitude: 0.5,
+    speed: 1,
+    map: surface.map,
+    normalMap: surface.normalMap,
+    roughnessMap: surface.roughnessMap,
+    normalScale: 0.8
+  });
+  return treeWindMaterial;
+}
+
+function scrubMaterial() {
+  if (scrubWindMaterial) return scrubWindMaterial;
+  const surface = foliageSurface();
+  scrubWindMaterial = windMaterial({
+    height: 2.4,
+    amplitude: 0.22,
+    speed: 1.3,
+    map: surface.map,
+    normalMap: surface.normalMap,
+    roughnessMap: surface.roughnessMap,
+    normalScale: 0.7
+  });
+  return scrubWindMaterial;
+}
 
 /// A category of instanced props: one geometry, one material, one draw call.
 class InstanceBucket {
@@ -53,6 +94,9 @@ class InstanceBucket {
     mesh.instanceMatrix.needsUpdate = true;
     if (hasColor && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.frustumCulled = true;
+    // Instanced props receive the sun's shadow but do not cast: one shadow
+    // draw for three thousand trees is not a trade a phone will take.
+    mesh.receiveShadow = true;
     scene.add(mesh);
     return mesh;
   }
@@ -80,6 +124,10 @@ export class World {
     this.buildings = [];
     this.setPieces = null;
     this.bucketRefs = null;
+    // Exposed for the detail layer, which places camps and ruins through the
+    // same instance buckets and collider list.
+    this.propMaterial = propMaterial();
+    this.Collider = Collider;
   }
 
   bucket(name, geometry, material) {
@@ -111,6 +159,8 @@ export class World {
     mesh.rotation.y = rotY;
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
     this.scene.add(mesh);
 
     for (const c of kit.colliders) this.addCollider(c, x, z, rotY, baseY);
@@ -119,7 +169,13 @@ export class World {
     // the XZ plane, which is what the collider transform above uses.
     const cos = Math.cos(rotY);
     const sin = Math.sin(rotY);
-    for (const a of kit.lootAnchors) {
+    // A ten-storey tower exposes twenty anchors, and forty-nine towers of them
+    // buried the island in loot — and the frame in draw calls. Take a spread of
+    // at most four per building instead.
+    const anchors = kit.lootAnchors;
+    const step = Math.max(1, Math.ceil(anchors.length / 4));
+    for (let i = 0; i < anchors.length; i += step) {
+      const a = anchors[i];
       this.lootSpots.push({
         x: x + a.x * cos + a.z * sin,
         y: baseY + a.y,
@@ -150,6 +206,7 @@ export class World {
 
     this.buildSkyline();
     this.buildCity();
+    this.buildStreetDetail();
     this.buildCoastalTown();
     this.buildIndustrial();
     this.buildFacility();
@@ -159,9 +216,11 @@ export class World {
     this.buildMountains();
     this.buildRoads();
     this.buildDistantScenery();
+    buildDetail(this);
 
     for (const bucket of this.buckets.values()) bucket.build(this.scene);
-    buildGroundCover(this.scene, r);
+    this.groundCover = buildGroundCover(this.scene, r);
+    buildUndergrowth(this.scene, r);
 
     return this;
   }
@@ -175,8 +234,10 @@ export class World {
   buildCity() {
     const site = POI_BY_ID.city;
     const r = this.random;
-    const GRID = 34;
-    const RANGE = 2;
+    // A tighter grid than the island's first draft: seven by seven blocks with
+    // narrow alleys, so the city reads as a city instead of towers in a park.
+    const GRID = 30;
+    const RANGE = 3;
 
     // Streets run on a grid; towers sit on the blocks between them.
     for (let gx = -RANGE; gx <= RANGE; gx++) {
@@ -185,7 +246,7 @@ export class World {
         const bz = site.z + gz * GRID;
         const d = Math.hypot(bx - site.x, bz - site.z);
 
-        if (d > site.flat + 20) continue;
+        if (d > site.flat + 8) continue;
         // The plaza in the middle is a monument, not a tower.
         if (d < 26) continue;
 
@@ -195,8 +256,8 @@ export class World {
         let floors = 2 + Math.round(coreT * 5 + r() * 3);
         if (roll < 0.1 && d > 60) floors = 1;
 
-        const w = 14 + r() * 8;
-        const dd = 12 + r() * 8;
+        const w = 16 + r() * 7;
+        const dd = 14 + r() * 7;
         const baseY = heightAt(bx, bz);
 
         if (roll < 0.12 && d > 40) {
@@ -246,8 +307,8 @@ export class World {
   scatterMiniPark(x, z, radius) {
     const pineGeo = makePineGeometry(9);
     const broadGeo = makeBroadleafGeometry(8);
-    const pivots = this.bucket('park-tree-a', pineGeo);
-    const broad = this.bucket('park-tree-b', broadGeo);
+    const pivots = this.bucket('park-tree-a', pineGeo, treeMaterial());
+    const broad = this.bucket('park-tree-b', broadGeo, treeMaterial());
     const n = 4;
     for (let i = 0; i < n; i++) {
       const a = this.random() * Math.PI * 2;
@@ -256,6 +317,64 @@ export class World {
       const pz = z + Math.sin(a) * rr;
       const py = heightAt(px, pz);
       (i % 2 ? pivots : broad).add(px, py, pz, this.random() * 6, 0.8 + this.random() * 0.5);
+    }
+  }
+
+  /// Kerbs, parked cars, planters and benches: the street-level detail that
+  /// makes the blocks between the towers feel like somewhere people live.
+  buildStreetDetail() {
+    const site = POI_BY_ID.city;
+    const r = this.random;
+    const GRID = 30;
+    const RANGE = 3;
+
+    const cars = [0x8a3b34, 0x35618c, 0xc9c4b6, 0x3f6d3f, 0xb08a3c].map((color) =>
+      this.bucket(`car-${color}`, makeCarGeometry(color), this.propMaterial));
+    const planters = this.bucket('planter', mergeParts([
+      { geometry: new THREE.BoxGeometry(1.3, 0.55, 1.3),
+        matrix: new THREE.Matrix4().setPosition(0, 0.27, 0), color: 0x8f8b82 },
+      { geometry: new THREE.SphereGeometry(0.62, 8, 6),
+        matrix: new THREE.Matrix4().makeScale(1, 0.7, 1).setPosition(0, 0.85, 0),
+        gradient: [0x2f5228, 0x6f9a4c] }
+    ]), this.propMaterial);
+    const dumpster = this.bucket('dumpster', mergeParts([
+      { geometry: new THREE.BoxGeometry(2.0, 1.2, 1.2),
+        matrix: new THREE.Matrix4().setPosition(0, 0.6, 0), color: 0x3f6d55 },
+      { geometry: new THREE.BoxGeometry(2.06, 0.12, 1.26),
+        matrix: new THREE.Matrix4().setPosition(0, 1.22, 0), color: 0x2f4f3f }
+    ]), this.propMaterial);
+    const benches = this.bucket('bench-street', makePropGeometry('bench'), this.propMaterial);
+
+    for (let i = 0; i < 90; i++) {
+      const gx = Math.floor(r() * (RANGE * 2 + 1)) - RANGE;
+      const gz = Math.floor(r() * (RANGE * 2 + 1)) - RANGE;
+      const offset = (r() - 0.5) * 12;
+      const onX = r() < 0.5;
+      const x = site.x + gx * GRID + (onX ? offset : GRID / 2);
+      const z = site.z + gz * GRID + (onX ? GRID / 2 : offset);
+      if (Math.hypot(x - site.x, z - site.z) > site.flat + 14) continue;
+      const y = heightAt(x, z);
+      if (y < 2) continue;
+
+      const roll = r();
+      if (roll < 0.4) {
+        const bucket = cars[Math.floor(r() * cars.length)];
+        bucket.add(x, y, z, (onX ? 0 : Math.PI / 2) + (r() - 0.5) * 0.15, 0.95 + r() * 0.15);
+      } else if (roll < 0.7) {
+        planters.add(x, y, z, r() * 6.28, 0.9 + r() * 0.3);
+      } else if (roll < 0.82) {
+        dumpster.add(x, y, z, r() * 6.28, 0.9 + r() * 0.2);
+      } else {
+        benches.add(x, y, z, r() * 6.28, 1);
+      }
+    }
+
+    // A crossroads of parked cars right at the plaza, where the fighting is.
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      const x = site.x + Math.cos(a) * 26;
+      const z = site.z + Math.sin(a) * 26;
+      cars[i % cars.length].add(x, heightAt(x, z), z, a + Math.PI / 2, 1);
     }
   }
 
@@ -285,7 +404,7 @@ export class World {
   buildCoastalTown() {
     const site = POI_BY_ID.town;
     const r = this.random;
-    const spots = 16;
+    const spots = 28;
 
     for (let i = 0; i < spots; i++) {
       const a = r() * Math.PI * 2;
@@ -313,8 +432,8 @@ export class World {
 
     // Beach props.
     const palmGeo = makePalmGeometry(10 + r() * 3);
-    const palmBucket = this.bucket('palm-town', palmGeo);
-    for (let i = 0; i < 22; i++) {
+    const palmBucket = this.bucket('palm-town', palmGeo, treeMaterial());
+    for (let i = 0; i < 30; i++) {
       const a = r() * Math.PI * 2;
       const rr = site.flat + 10 + r() * 34;
       const x = site.x + Math.cos(a) * rr;
@@ -326,7 +445,7 @@ export class World {
 
     const crateGeo = makePropGeometry('crate', 0x9a7b4c);
     const crateBucket = this.bucket('crate-town', crateGeo);
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 24; i++) {
       const a = r() * Math.PI * 2;
       const rr = Math.sqrt(r()) * site.flat;
       const x = site.x + Math.cos(a) * rr;
@@ -336,7 +455,20 @@ export class World {
       crateBucket.add(x, y, z, r() * 6.28, 1);
     }
 
-    this.scatterLootAt(site, 26, 1.0);
+    // Parked cars and bins along the seafront, breaking up the open grass.
+    const townCars = [0x8a3b34, 0x35618c, 0xc9c4b6].map((color) =>
+      this.bucket(`car-town-${color}`, makeCarGeometry(color), this.propMaterial));
+    for (let i = 0; i < 16; i++) {
+      const a = r() * Math.PI * 2;
+      const rr = 16 + Math.sqrt(r()) * (site.flat - 10);
+      const x = site.x + Math.cos(a) * rr;
+      const z = site.z + Math.sin(a) * rr;
+      const y = heightAt(x, z);
+      if (y < 2) continue;
+      townCars[i % townCars.length].add(x, y, z, a + Math.PI / 2 + (r() - 0.5) * 0.6, 1);
+    }
+
+    this.scatterLootAt(site, 30, 1.0);
     this.chestSpots.push({ x: site.x + 6, y: heightAt(site.x + 6, site.z + 6), z: site.z + 6, tier: 'house' });
     this.chestSpots.push({ x: site.x - 10, y: heightAt(site.x - 10, site.z + 4), z: site.z + 4, tier: 'house' });
   }
@@ -573,16 +705,19 @@ export class World {
     const r = this.random;
     const pineGeo = makePineGeometry(13);
     const broadGeo = makeBroadleafGeometry(10);
-    const bushGeo = makeBushGeometry(1.2);
+    const bushGeo = makeBushGeometry(0.85);
     const rockGeo = makeRockGeometry(1.8);
 
-    const pines = this.bucket('pine', pineGeo);
-    const broads = this.bucket('broadleaf', broadGeo);
-    const bushes = this.bucket('bush', bushGeo);
+    const pines = this.bucket('pine', pineGeo, treeMaterial());
+    const broads = this.bucket('broadleaf', broadGeo, treeMaterial());
+    const bushes = this.bucket('bush', bushGeo, scrubMaterial());
     const rocks = this.bucket('rock', rockGeo);
 
     // Dense stands inside the grove, thinning across the rest of the island.
-    const COUNT = 1900;
+    // The island is meant to read as forest floor, not a lawn with trees on it;
+    // the count is tuned so the instanced canopy still leaves frame time for
+    // sixteen operatives and their shadows.
+    const COUNT = 2300;
     let placed = 0;
     let guard = 0;
 
@@ -622,7 +757,7 @@ export class World {
     }
 
     // Undergrowth and stones across the green parts.
-    for (let i = 0; i < 900; i++) {
+    for (let i = 0; i < 1800; i++) {
       const a = r() * Math.PI * 2;
       const rr = Math.sqrt(r()) * ISLAND.radius * 0.9;
       const x = Math.cos(a) * rr;
@@ -630,7 +765,7 @@ export class World {
       const h = heightAt(x, z);
       if (h < 2.4) continue;
       if (r() < 0.72) {
-        bushes.add(x, h, z, r() * 6.28, 0.7 + r() * 0.9);
+        bushes.add(x, h, z, r() * 6.28, 0.6 + r() * 0.7);
       } else {
         rocks.add(x, h, z, r() * 6.28, 0.6 + r() * 1.4);
       }
@@ -649,7 +784,7 @@ export class World {
   buildBeach() {
     const r = this.random;
     const palmGeo = makePalmGeometry(11);
-    const palms = this.bucket('palm', palmGeo);
+    const palms = this.bucket('palm', palmGeo, treeMaterial());
     const rockGeo = makeRockGeometry(2.4);
     const rocks = this.bucket('beach-rock', rockGeo);
 
@@ -687,7 +822,7 @@ export class World {
     const rockGeo = makeRockGeometry(3.2);
     const rocks = this.bucket('mountain-rock', rockGeo);
     const pineGeo = makePineGeometry(10);
-    const pines = this.bucket('alpine-pine', pineGeo);
+    const pines = this.bucket('alpine-pine', pineGeo, treeMaterial());
 
     for (const m of [
       { x: 168, z: -318, r: 230, h: 122 },

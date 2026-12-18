@@ -9,7 +9,7 @@ import { Character, makeWeaponMesh } from './character.js';
 import { Body, stepBody } from '../systems/physics.js';
 import { Inventory } from '../systems/inventory.js';
 import { WEAPONS, PHYSICS, MATCH, RARITY_BY_ID, BUILD } from '../core/config.js';
-import { heightAt } from '../world/heightfield.js';
+import { heightAt, biomeAt } from '../world/heightfield.js';
 
 const PALETTE = {
   skin: 0xc08a63,
@@ -253,7 +253,24 @@ export class Player {
     this.body.velocity.y = 0;
     this.body.onGround = true;
     this.character.setGliderVisible(false);
+    this.character.land(1.4);
     ctx.onLand?.();
+  }
+
+  /// The material under the feet, for the footstep sound and the landing dust.
+  surfaceUnderfoot() {
+    if (this.body.swimming || this.body.inWater) return 'water';
+    const tag = this.body.supportTag;
+    if (tag === 'pier') return 'wood';
+    if (tag && tag !== 'terrain') return 'stone';
+
+    const { x, z } = this.body.position;
+    const biome = biomeAt(x, z);
+    if (biome === 'beach' || biome === 'shore') return 'sand';
+    if (biome === 'rock' || biome === 'cliff' || biome === 'snow') return 'stone';
+    if (biome === 'forest') return 'dirt';
+    if (biome === 'field') return 'dirt';
+    return 'grass';
   }
 
   updateGround(dt, ctx) {
@@ -367,7 +384,7 @@ export class Player {
       this.footstepPhase += dt * this.poseState.speed * 0.42;
       if (this.footstepPhase > 1) {
         this.footstepPhase = 0;
-        this.onFootstep?.(this.sprinting);
+        this.onFootstep?.(this.sprinting, this.surfaceUnderfoot());
       }
     }
 

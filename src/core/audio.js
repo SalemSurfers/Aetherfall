@@ -25,14 +25,17 @@ function ensureContext() {
   master.gain.value = 0.5;
   master.connect(ctx.destination);
 
-  // One second of white noise, reused by every percussive sound.
-  const length = Math.floor(ctx.sampleRate * 1.0);
-  noiseBuffer = ctx.createBuffer(1, length, ctx.sampleRate);
-  const data = noiseBuffer.getChannelData(0);
-  for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
-
+  noiseBuffer = makeNoiseBuffer(1.0);
   started = true;
   return ctx;
+}
+
+function makeNoiseBuffer(seconds) {
+  const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+  return buffer;
 }
 
 /// Wakes the audio context. Call on the first user gesture.
@@ -49,12 +52,16 @@ function now() {
   return ctx.currentTime;
 }
 
-/// A pitched blip: short, with an exponential tail.
-function tone({ freq = 440, endFreq = null, type = 'sine', duration = 0.15, gain = 0.3, delay = 0 }) {
+/// A pitched blip: short, with an exponential tail. `at` schedules it on an
+/// absolute clock, which is how the music keeps time without a per-note timer.
+function tone({
+  freq = 440, endFreq = null, type = 'sine', duration = 0.15, gain = 0.3,
+  delay = 0, at = null, dest = null
+}) {
   const osc = ctx.createOscillator();
   const env = ctx.createGain();
   osc.type = type;
-  const t0 = now() + delay;
+  const t0 = at ?? (now() + delay);
   osc.frequency.setValueAtTime(freq, t0);
   if (endFreq !== null) {
     osc.frequency.exponentialRampToValueAtTime(Math.max(1, endFreq), t0 + duration);
@@ -62,28 +69,34 @@ function tone({ freq = 440, endFreq = null, type = 'sine', duration = 0.15, gain
   env.gain.setValueAtTime(0.0001, t0);
   env.gain.exponentialRampToValueAtTime(gain, t0 + 0.008);
   env.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
-  osc.connect(env).connect(master);
+  osc.connect(env).connect(dest ?? master);
   osc.start(t0);
   osc.stop(t0 + duration + 0.02);
 }
 
-/// Filtered noise burst: impacts, footsteps, gunshots' body.
-function noiseBurst({ duration = 0.12, gain = 0.3, filterType = 'lowpass', freq = 1200, q = 1, delay = 0 }) {
+/// Filtered noise burst: impacts, footsteps, wind.
+function noiseBurst({
+  duration = 0.12, gain = 0.3, filterType = 'lowpass', freq = 1200, q = 1,
+  delay = 0, at = null, dest = null, endFreq = null
+}) {
   const source = ctx.createBufferSource();
   source.buffer = noiseBuffer;
   source.loop = false;
 
   const filter = ctx.createBiquadFilter();
   filter.type = filterType;
-  filter.frequency.setValueAtTime(freq, now() + delay);
+  const t0 = at ?? (now() + delay);
+  filter.frequency.setValueAtTime(freq, t0);
+  if (endFreq !== null) {
+    filter.frequency.exponentialRampToValueAtTime(Math.max(60, endFreq), t0 + duration);
+  }
   filter.Q.value = q;
 
   const env = ctx.createGain();
-  const t0 = now() + delay;
   env.gain.setValueAtTime(gain, t0);
   env.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
 
-  source.connect(filter).connect(env).connect(master);
+  source.connect(filter).connect(env).connect(dest ?? master);
   source.start(t0);
   source.stop(t0 + duration + 0.02);
 }
@@ -190,6 +203,78 @@ const SOUNDS = {
   defeat() {
     tone({ freq: 330, endFreq: 110, type: 'triangle', duration: 1.1, gain: 0.2 });
     tone({ freq: 220, endFreq: 74, type: 'sine', duration: 1.3, gain: 0.14, delay: 0.15 });
+  },
+
+  // --- Ejecting from the bus ----------------------------------------------
+  eject() {
+    noiseBurst({ duration: 0.75, gain: 0.24, filterType: 'bandpass', freq: 260, q: 0.5, endFreq: 1800 });
+    tone({ freq: 120, endFreq: 420, type: 'triangle', duration: 0.5, gain: 0.1 });
+  },
+  busHorn() {
+    tone({ freq: 196, type: 'sawtooth', duration: 0.7, gain: 0.12 });
+    tone({ freq: 294, type: 'sawtooth', duration: 0.7, gain: 0.09, delay: 0.03 });
+  },
+
+  // --- Footsteps, by surface ----------------------------------------------
+  footstepGrass() {
+    noiseBurst({ duration: 0.09, gain: 0.06, filterType: 'bandpass', freq: 900, q: 0.7 });
+    noiseBurst({ duration: 0.06, gain: 0.035, filterType: 'highpass', freq: 3200, delay: 0.02 });
+  },
+  footstepDirt() {
+    noiseBurst({ duration: 0.1, gain: 0.07, filterType: 'lowpass', freq: 700 });
+    noiseBurst({ duration: 0.05, gain: 0.03, filterType: 'bandpass', freq: 2400, delay: 0.03 });
+  },
+  footstepSand() {
+    noiseBurst({ duration: 0.13, gain: 0.055, filterType: 'bandpass', freq: 1500, q: 0.5 });
+  },
+  footstepStone() {
+    noiseBurst({ duration: 0.07, gain: 0.07, filterType: 'bandpass', freq: 1800, q: 1.4 });
+    tone({ freq: 220, endFreq: 140, type: 'square', duration: 0.04, gain: 0.03 });
+  },
+  footstepWood() {
+    noiseBurst({ duration: 0.08, gain: 0.075, filterType: 'lowpass', freq: 520 });
+    tone({ freq: 165, endFreq: 120, type: 'triangle', duration: 0.07, gain: 0.045 });
+  },
+  footstepWater() {
+    noiseBurst({ duration: 0.22, gain: 0.09, filterType: 'bandpass', freq: 1100, q: 0.4 });
+    noiseBurst({ duration: 0.14, gain: 0.04, filterType: 'highpass', freq: 2600, delay: 0.05 });
+  },
+  footstepSprint() {
+    noiseBurst({ duration: 0.08, gain: 0.09, filterType: 'lowpass', freq: 800 });
+  },
+
+  // --- Storm ---------------------------------------------------------------
+  stormTick() {
+    tone({ freq: 880, type: 'square', duration: 0.055, gain: 0.07 });
+  },
+  stormWarning() {
+    tone({ freq: 740, type: 'square', duration: 0.12, gain: 0.1 });
+    tone({ freq: 560, type: 'square', duration: 0.16, gain: 0.09, delay: 0.14 });
+  },
+  stormSiren() {
+    const osc = ctx.createOscillator();
+    const env = ctx.createGain();
+    const t0 = now();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(320, t0);
+    osc.frequency.linearRampToValueAtTime(620, t0 + 1.1);
+    osc.frequency.linearRampToValueAtTime(320, t0 + 2.2);
+    env.gain.setValueAtTime(0.0001, t0);
+    env.gain.exponentialRampToValueAtTime(0.09, t0 + 0.3);
+    env.gain.exponentialRampToValueAtTime(0.0001, t0 + 2.3);
+    osc.connect(env).connect(master);
+    osc.start(t0);
+    osc.stop(t0 + 2.35);
+  },
+  stormRumble() {
+    noiseBurst({ duration: 1.2, gain: 0.11, filterType: 'lowpass', freq: 220, q: 0.4 });
+  },
+
+  // --- Ambience ------------------------------------------------------------
+  bird() {
+    const base = 2100 + Math.random() * 900;
+    tone({ freq: base, endFreq: base * 1.35, type: 'sine', duration: 0.09, gain: 0.025 });
+    tone({ freq: base * 1.1, endFreq: base * 0.9, type: 'sine', duration: 0.11, gain: 0.02, delay: 0.12 });
   }
 };
 
@@ -221,4 +306,171 @@ export function playAt(name, distance) {
 
 export function audioReady() {
   return Boolean(started);
+}
+
+// --- Footsteps ---------------------------------------------------------------
+
+const FOOTSTEP_BY_SURFACE = {
+  grass: 'footstepGrass',
+  dirt: 'footstepDirt',
+  sand: 'footstepSand',
+  stone: 'footstepStone',
+  wood: 'footstepWood',
+  metal: 'footstepStone',
+  water: 'footstepWater'
+};
+
+/// A footstep on a named surface, louder and lower when sprinting.
+export function footstep(surface = 'grass', sprinting = false) {
+  const name = FOOTSTEP_BY_SURFACE[surface] ?? 'footstepGrass';
+  playSound(name, sprinting ? 1.25 : 0.85);
+}
+
+// --- Music -------------------------------------------------------------------
+
+let musicGain = null;
+let music = null;
+
+const STEP = 0.135;             // one sixteenth of a bar at ~111 bpm
+const BASS = [45, 45, 0, 45, 48, 0, 48, 0, 41, 41, 0, 41, 43, 0, 43, 0];
+const MELODY = [76, 0, 79, 0, 76, 0, 72, 74, 77, 0, 76, 0, 74, 72, 69, 0];
+const CHORDS = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62]];
+
+const midi = (n) => 440 * Math.pow(2, (n - 69) / 12);
+
+/// The Battle Bus theme: a marching loop of bass, brass stabs and snare.
+function playMusicStep(step, at) {
+  const bar = Math.floor(step / 16) % 4;
+  const beat = step % 16;
+
+  if (BASS[beat]) {
+    tone({ freq: midi(BASS[beat]), type: 'sawtooth', duration: 0.19, gain: 0.13, at, dest: musicGain });
+    tone({ freq: midi(BASS[beat] - 12), type: 'triangle', duration: 0.24, gain: 0.1, at, dest: musicGain });
+  }
+
+  if (beat % 4 === 0) {
+    for (const note of CHORDS[bar]) {
+      tone({ freq: midi(note), type: 'triangle', duration: 0.5, gain: 0.032, at, dest: musicGain });
+    }
+  }
+
+  if (MELODY[beat]) {
+    tone({ freq: midi(MELODY[beat]), type: 'square', duration: 0.16, gain: 0.035, at, dest: musicGain });
+    tone({ freq: midi(MELODY[beat] + 12), type: 'sine', duration: 0.14, gain: 0.02, at, dest: musicGain });
+  }
+
+  // March snare and a kick on the downbeats.
+  if (beat === 4 || beat === 12) {
+    noiseBurst({ duration: 0.09, gain: 0.07, filterType: 'bandpass', freq: 1900, q: 0.8, at, dest: musicGain });
+  }
+  if (beat === 0 || beat === 8) {
+    tone({ freq: 110, endFreq: 45, type: 'sine', duration: 0.16, gain: 0.13, at, dest: musicGain });
+  }
+  if (beat % 2 === 0) {
+    noiseBurst({ duration: 0.03, gain: 0.018, filterType: 'highpass', freq: 6500, at, dest: musicGain });
+  }
+}
+
+/// Starts the looping bus theme. Safe to call before the context is running:
+/// scheduling simply waits until the first gesture resumes it.
+export function startMusic(name = 'battlebus') {
+  const c = ensureContext();
+  if (!c) return;
+  if (!musicGain) {
+    musicGain = c.createGain();
+    musicGain.gain.value = 0;
+    musicGain.connect(master);
+  }
+  musicGain.gain.cancelScheduledValues(now());
+  musicGain.gain.linearRampToValueAtTime(0.9, now() + 1.4);
+  music = { name, step: 0, next: now() + 0.2 };
+}
+
+export function stopMusic(fade = 0.8) {
+  if (!musicGain) {
+    music = null;
+    return;
+  }
+  musicGain.gain.cancelScheduledValues(now());
+  musicGain.gain.linearRampToValueAtTime(0, now() + fade);
+  music = null;
+}
+
+// --- Ambience ----------------------------------------------------------------
+
+let ambience = null;
+
+/// Wind bed and the occasional bird, under everything else.
+export function startAmbience() {
+  const c = ensureContext();
+  if (!c || ambience) return;
+
+  const gain = c.createGain();
+  gain.gain.value = 0;
+  gain.connect(master);
+
+  const source = c.createBufferSource();
+  source.buffer = makeNoiseBuffer(4);
+  source.loop = true;
+
+  const filter = c.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.value = 420;
+  filter.Q.value = 0.5;
+
+  // A slow gust: the wind bed swells and falls instead of hissing flat.
+  const lfo = c.createOscillator();
+  const lfoGain = c.createGain();
+  lfo.frequency.value = 0.075;
+  lfoGain.gain.value = 0.012;
+  lfo.connect(lfoGain).connect(gain.gain);
+
+  source.connect(filter).connect(gain);
+  source.start();
+  lfo.start();
+  gain.gain.linearRampToValueAtTime(0.045, c.currentTime + 4);
+
+  ambience = { gain, source, filter, lfo, nextBird: c.currentTime + 6 };
+}
+
+export function stopAmbience() {
+  if (!ambience) return;
+  try {
+    ambience.source.stop();
+    ambience.lfo.stop();
+  } catch {
+    // Already stopped; nothing to do.
+  }
+  ambience.gain.disconnect();
+  ambience = null;
+}
+
+function updateAmbience() {
+  if (!ambience) return;
+  if (ctx.currentTime > ambience.nextBird) {
+    playSound('bird', 0.6 + Math.random() * 0.5);
+    ambience.nextBird = ctx.currentTime + 7 + Math.random() * 16;
+  }
+}
+
+// --- Frame hook ---------------------------------------------------------------
+
+/// Advances the scheduled music and ambience. Call once per frame; it only
+/// queues notes a fraction of a second ahead, never a whole song.
+export function updateAudio() {
+  if (!ctx || ctx.state !== 'running') return;
+
+  if (music) {
+    // If the tab was asleep, jump forward rather than firing every missed note.
+    if (music.next < ctx.currentTime - 0.25) music.next = ctx.currentTime + 0.05;
+    let guard = 0;
+    while (music.next < ctx.currentTime + 0.25 && guard < 16) {
+      playMusicStep(music.step, music.next);
+      music.step = (music.step + 1) % 64;
+      music.next += STEP;
+      guard++;
+    }
+  }
+
+  updateAmbience();
 }

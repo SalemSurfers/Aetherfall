@@ -1,0 +1,44 @@
+name: Standalone build
+
+# Builds dist/aetherfall.html — the whole game in one self-contained file —
+# and leaves it two places to download it from: the run's Artifacts, and the
+# "standalone" release page.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build the single file
+        run: node tools/build-standalone.mjs
+
+      - name: Upload the file as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aetherfall-standalone
+          path: dist/aetherfall.html
+
+      # Attach the same file to a release, so it has a stable download link
+      # that does not expire. A release failure must not hide the artifact.
+      - name: Attach the file to the "standalone" release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view standalone >/dev/null 2>&1 || \
+            gh release create standalone --title "Aetherfall — single file" \
+              --notes "aetherfall.html is the whole game in one file: upload it to GitHub Pages, Netlify Drop or any website host as index.html."
+          gh release upload standalone dist/aetherfall.html --clobber

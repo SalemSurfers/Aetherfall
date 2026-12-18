@@ -7,7 +7,7 @@
 export const ISLAND = {
   radius: 640,
   terrainSize: 1700,
-  terrainSegments: 200,
+  terrainSegments: 240,
   seaLevel: 0,
   // The sea runs out past the sky dome's horizon, so there is never a visible
   // edge to the world.
@@ -190,4 +190,20 @@ export const BUILD = {
     stone: 0x9aa3ad,
     metal: 0x7f8b99
   }
+};
+
+// --- Networking --------------------------------------------------------------
+//
+// The frontend stays static on GitHub Pages; this is the only place that has
+// to know where the Colyseus server lives. `productionUrl` is what every
+// player gets by default — set it to your deployed server before publishing.
+// A `?server=` query parameter or the field in the multiplayer menu overrides
+// it without touching the code.
+export const NET = {
+  roomName: 'battle',
+  maxClients: 8,
+  // Position updates per second, each way.
+  sendHz: 15,
+  defaultPort: 2567,
+  productionUrl: ''
 };

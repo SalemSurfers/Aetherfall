@@ -21,7 +21,14 @@ renderer.setClearColor(0x8fb4cf);
 // sRGB output is both correct and the cheapest thing that looks right.
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 1.02;
+// One shadow cascade, focused on the player by focusSun(). A phone gets a
+// smaller map than a desktop, because the cost is per-pixel of depth.
+const coarsePointer = window.matchMedia('(any-pointer: coarse)').matches;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.shadowMap.autoUpdate = true;
+renderer.userData = { shadowMapSize: coarsePointer ? 1024 : 2048 };
 stage.appendChild(renderer.domElement);
 
 // Far plane is generous: the camera rides the bus at 235 units and looks across
